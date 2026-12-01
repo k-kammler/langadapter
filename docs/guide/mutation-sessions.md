@@ -25,7 +25,7 @@ means the suite passed under the mutant. The other subcategories are
 `no_named_test`, `timeout` and `non_viable` for a detected mutant, and a
 mutant `not_run` is `incompetent`, `skipped` or `untested`
 (`langadapter.mutation.SUBCATEGORIES`). The key's `file` is the module path
-as the system writes it, with backslashes on Windows.
+with forward slashes on every system.
 
 The examples are where [Getting started](../getting-started.md#run-a-suite) says.
 
@@ -61,7 +61,8 @@ The Cosmic Ray configuration is
 `adapter.mutations.open_session`, which checks the options and the project
 before it opens the session. Each run takes its own
 `langadapter.mutation.MutationRequest` with the target, suite,
-catalogue, timeouts and attribution mode:
+catalogue, timeouts and attribution mode, and refuses a target outside the
+project with `InvalidRequest` before the engine sees it:
 
 ```python
 from langadapter.python.cosmic_ray import CosmicRaySettings
@@ -213,40 +214,12 @@ and the other suites keep their verdicts. `result.kill_matrix(name)` is that
 suite's own kill matrix, and `result.kill_matrix()` the union of all suites,
 with each suite's verdict on every row.
 
-## Measured and derived results
-
-A measurement runs the tests against the mutants. A derived result applies
-a rule to an earlier measurement instead: it can be much faster, and it is
-not guaranteed to equal a fresh measurement. Use the measurement where a
-result must be exact, and keep a derived result beside it for comparison.
-
-- `session.run` and `session.per_suite` measure. No result they return is
-  derived.
-- `run.derive_for_tests(kept, covered_lines=...)` derives the result for a
-  subset of a measured run's tests. A killed mutant stays killed when a
-  kept test is one of its recorded killers, when it is `non_viable`, when it was
-  killed without a named test, or, for a timeout or a kill whose run did not
-  record every killing test, when the kept tests cover its line or its line
-  is unknown. Otherwise it counts as survived. The result is marked derived
-  (`run.derivation`, with its assumption), and each mutant keeps its
-  measured status and the rule that decided it. A kill the run attributed
-  to a file rather than a test is refused, since no rule decides it.
-- `langadapter.mutation.restrict_kill_matrix` applies the same
-  rule to a saved kill matrix and marks its result the same way: the
-  matrix's `derived` and each row's measured status and rule.
-- A pooled run of several suites, staged with `adapter.sources.stage_pool`
-  ([Source analysis](source-analysis.md#pooled-suites)), serves one such
-  derivation per suite. `pool.derive(kill_matrix, slot, covered_lines=...)`
-  restricts the pooled run's saved matrix to the mutants that suite's tests
-  killed and the lines they cover, and names the suite's killers as its
-  standalone run names them. Run the pooled suite with attribution `all`,
-  so that every killing test is recorded.
+## The mutant's key
 
 Every saved row carries the mutant's `key`: its file, operator, occurrence,
 line, column and the hash of its change. The key names the same mutant in
 every run of one target and catalogue on one platform with one engine
-version, a pooled and a standalone run included, where the engine's own ids
-may differ between runs. A derived and a measured verdict therefore compare
-mutant by mutant. Keys from different platforms or engine versions need not
-match: the file is written with the platform's path separator, and the hash
-is that of the change as the engine writes it.
+version, where the engine's own ids may differ between runs. The verdicts of
+two runs therefore compare mutant by mutant. Keys from different platforms
+or engine versions need not match: the file is written with the platform's
+path separator, and the hash is that of the change as the engine writes it.

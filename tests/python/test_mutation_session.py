@@ -18,7 +18,6 @@ from langadapter.mutation import (
 )
 from langadapter.outcomes import Outcome
 from langadapter.python import _cosmic_ray as engine_module
-from langadapter.python._cosmic_ray import MutationSession
 from langadapter.python.adapter import PythonAdapter
 
 TARGET = "def add(a, b):\n    return a + b\n"
@@ -266,7 +265,6 @@ def test_group_measure_preserves_native_verdicts(tmp_path):
     assert measured.score() == flat.score() == 100.0
     assert measured.identity == flat.identity
     assert verdicts(measured) == verdicts(flat)
-    assert measured.resolution.requested == "measure" and measured.resolution.method == "measured"
 
 
 @pytest.mark.mutation_tool
@@ -648,19 +646,6 @@ def test_a_request_can_turn_the_journal_off(tmp_path):
     assert _timeout_readings(mutant) == []
 
 
-def test_a_suite_carrying_the_instrument_takes_no_plugin(tmp_path, carry_instrument):
-    """The instrument's hooks write the journal. The plugin beside them
-    would write every line twice. A setup file counts whether the request
-    lists it or pytest loads it for the test files."""
-    adapter, root, suite = _project(tmp_path, ("test_strong.py", STRONG))
-    carries = MutationSession._carries_instrument
-    assert not carries(MutationRequest(target="arith.py", suite=suite))
-    carry_instrument(root / "tests")
-    assert carries(MutationRequest(target="arith.py", suite=suite))
-    listed = lb.Suite(suite.root, suite.test_files, ("conftest.py",))
-    assert carries(MutationRequest(target="arith.py", suite=listed))
-
-
 @pytest.mark.mutation_tool
 def test_a_crash_kill_is_verified_and_attributed_to_its_file(tmp_path):
     adapter, root, suite = _project(tmp_path, ("test_uses.py", USES_CHECK),
@@ -684,10 +669,6 @@ def test_a_crash_kill_is_verified_and_attributed_to_its_file(tmp_path):
         ev.ATTRIBUTED, (("test_unrelated.py", False), ("test_uses.py", True)))
     assert mutant.killing_tests == ()
     assert "unresolved" not in mutant.row
-    with pytest.raises(InvalidRequest) as refused:
-        run.derive_for_tests([lb.TestId("test_uses.py", "test_positive")],
-                             covered_lines=[5])
-    assert refused.value.field == "run"
 
 
 @pytest.mark.mutation_tool

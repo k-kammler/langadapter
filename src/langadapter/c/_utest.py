@@ -17,9 +17,11 @@ import subprocess
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
+from langadapter._execution_scope import reraise_unresolved
 from langadapter.execution import _as_text
+from langadapter.c import _toolchain
 
 #: The directory holding utest.h, as the test compile's include directory.
 def header_dir() -> Path:
@@ -41,7 +43,11 @@ _OUTCOMES = {"OK": "passed", "FAILED": "failed", "SKIPPED": "skipped"}
 #: line break reaches the output in the test that wrote it. A known limit:
 #: stdbuf works through LD_PRELOAD, so the environment of a suite run's and
 #: a run as delivered's program holds LD_PRELOAD, which a test can read.
+#: macOS starts no stdbuf (``line_buffered``).
 LINE_BUFFERED = ("stdbuf", "-oL")
+#: The variable of coreutils' libstdbuf that sets stdout's buffering, L
+#: for line-buffered, which ``data/line_buffered.c`` reads on macOS.
+STDOUT_BUFFERING = "_STDBUF_O"
 #: The command before a whole program that writes its stderr into its stdout,
 #: so that each test's section of the output holds the test's own lines of
 #: both, in the order they came.
@@ -261,6 +267,7 @@ def run_one(program: Path, name: str, run, *, cwd: str, env, timeout_s: float) -
     try:
         done = run([str(program), f"--filter={name}"], cwd=cwd, env=env, timeout=timeout_s)
     except subprocess.TimeoutExpired as expired:
+        reraise_unresolved(expired)
         output = outputs(_as_text(expired.stdout), _as_text(expired.stderr))[1]
         return TestRun(name, "timed_out", None,
                        f"the test reached its timeout of {timeout_s:g} s", output)
@@ -290,6 +297,18 @@ class ProgramRun:
     code: Optional[int]
 
 
+def line_buffered(argv: Sequence[str],
+                  env: Mapping[str, str]) -> Tuple[List[str], Dict[str, str]]:
+    """The command and the variables that start ``argv`` with its stdout
+    line-buffered: under ``LINE_BUFFERED`` on Linux, and on macOS with
+    ``_STDBUF_O=L`` for the program's own ``data/line_buffered.c``, since
+    stdbuf there also flattens the program's symbol namespace, which the
+    measurements, started without stdbuf, would not share."""
+    if _toolchain.system() == "macos":
+        return list(argv), {**env, STDOUT_BUFFERING: "L"}
+    return [*LINE_BUFFERED, *argv], env
+
+
 def run_program(program: Path, run, *, cwd: str, env, timeout_s: float) -> ProgramRun:
     """Run every test of ``program`` in its one process, in their order of
     definition, as utest.h's own main does, its output line-buffered. A test
@@ -298,11 +317,12 @@ def run_program(program: Path, run, *, cwd: str, env, timeout_s: float) -> Progr
     after a result line it printed itself, and the tests after it have
     none."""
     try:
-        done = run([*ONE_STREAM, *LINE_BUFFERED, str(program)], cwd=cwd, env=env,
-                   timeout=timeout_s)
+        argv, env = line_buffered([str(program)], env)
+        done = run([*ONE_STREAM, *argv], cwd=cwd, env=env, timeout=timeout_s)
         stdout, stderr, code, timed_out = (_as_text(done.stdout), _as_text(done.stderr),
                                            done.returncode, False)
     except subprocess.TimeoutExpired as expired:
+        reraise_unresolved(expired)
         stdout, stderr, code, timed_out = (_as_text(expired.stdout), _as_text(expired.stderr),
                                            None, True)
     lines = plain(stdout).splitlines()

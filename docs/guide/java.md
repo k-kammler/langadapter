@@ -32,7 +32,10 @@ a tool cache, which a run fills from Maven Central once.
 that forbids downloads and where a container reads both. JaCoCo's and PIT's jars and the other jars of fixed versions must match
 the SHA-256 that LangAdapter pins for them, downloaded or found in the cache.
 The other jars, chosen by the project's JUnit version, are checked against
-their published SHA-1 when they are downloaded. The quick check
+their published SHA-1 when they are downloaded. The JUnit console launcher
+is the one of the project's own JUnit Platform, from Platform 1.4 (JUnit
+5.4) on: an older platform's launcher lacks options every run passes, so a
+run there reads missing setup. The quick check
 never downloads, and the tool check downloads only when the request sets
 `allow_acquisition`, as
 [Setup checks](../explanation/environment-selection.md#setup-checks)
@@ -110,7 +113,8 @@ and reverse-order execution are not implemented for Java. A suite run also
 refuses `module_under_test` and `isolation_config`: Java runs the project's
 own test configuration. Requests for them are refused explicitly, never
 silently ignored. `sources.code_smells` and `tests.profile_suite` are not
-implemented and answer `unsupported`.
+implemented and answer `unsupported`. `tests.excluded_items` lists only the
+items of [`enum_default`](excluded-items.md#java).
 [Scores and partial results](../explanation/outcomes.md#scores-and-partial-results)
 says what a failed or incomplete measurement supplies.
 
@@ -121,3 +125,18 @@ build output stays.
 
 Java in a Linux container you run yourself is described in
 [Containers](containers.md), and warmed JVM timing in [Timing](timing.md).
+
+## macOS
+
+On macOS `/usr/bin/java` is Apple's launcher of an installed JDK. A context
+whose `java` is the launcher, through `java_home`, `JAVA_HOME`, an
+`Interpreter` or the java on PATH that `langadapter check --example` takes,
+runs the JDK the launcher runs: the one the `JAVA_HOME` of the context's
+environment names, else the one `/usr/libexec/java_home` prints. Without
+one the context is refused with a reason that points to
+`/usr/libexec/java_home -V`, which lists the installed JDKs. The setup
+questions propose the JDK `/usr/libexec/java_home` names and never start
+the launcher, which opens an installation dialog on a Mac without a JDK.
+The setup inspection runs nothing, so it does not learn the JDK the
+launcher runs. It reports that the launcher's own directory holds no JDK
+and asks for a JDK by its home, which `/usr/libexec/java_home -V` lists.

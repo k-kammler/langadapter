@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Tuple
 
 from langadapter.c._utest import TestRun, last_lines, outputs, program_ended
+from langadapter._execution_scope import reraise_unresolved
 from langadapter.execution import _as_text
 
 #: The one test of a program.
@@ -34,6 +35,7 @@ def run_one(program: Path, name: str, run, *, cwd: str, env, timeout_s: float) -
     try:
         done = run([str(program)], cwd=cwd, env=env, timeout=timeout_s)
     except subprocess.TimeoutExpired as expired:
+        reraise_unresolved(expired)
         output = outputs(_as_text(expired.stdout), _as_text(expired.stderr))[1]
         return TestRun(name, "timed_out", None,
                        f"the program reached its timeout of {timeout_s:g} s", output)

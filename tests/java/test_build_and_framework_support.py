@@ -112,3 +112,21 @@ def test_a_testng_suite_run_is_unsupported(java_project, jdks, maven):
     run = adapter.tests.run_suite(SuiteRunRequest(
         lb.Suite(str(project / "src" / "test" / "java"), ("demo/CalcTest.java",)), 600))
     assert run.outcome is lb.Outcome.UNSUPPORTED and TESTNG in run.reason, (run.reason, run.output)
+
+
+def test_a_jupiter_5_9_project_runs_its_tests_on_its_own_platform(java_project, jdks, maven):
+    """A project on JUnit Jupiter 5.9.2 runs its tests with the console
+    launcher of its own JUnit Platform, 1.9.2, which takes its options
+    without the subcommand execute."""
+    java = os.path.join(_real_jdk(jdks).home, "bin", "java.exe" if os.name == "nt" else "java")
+    project = java_project("maven", 11, "junit5")
+    pom = project / "pom.xml"
+    pom.write_text(pom.read_text(encoding="utf-8").replace("5.14.4", "5.9.2"), encoding="utf-8",
+                   newline="\n")
+    adapter = lb.create("java", lb.ProjectContext(str(project), lb.Interpreter(path=java),
+                                                  environment={"LANGADAPTER_MAVEN": maven}))
+    run = adapter.tests.run_suite(SuiteRunRequest(
+        lb.Suite(str(project / "src" / "test" / "java"), ("demo/CalcTest.java",)), 600))
+    assert run.outcome is lb.Outcome.COMPLETED, (run.reason, run.output[-2000:])
+    assert run.counts.passed > 0 and run.counts.failed == 0
+    assert dict(run.identity.toolchain.tools)["junit-platform"] == "1.9.2"

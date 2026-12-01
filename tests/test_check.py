@@ -4,6 +4,7 @@ import dataclasses
 import importlib.util
 import inspect
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -242,6 +243,57 @@ def _toy_step(index):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+#: The Java build's launcher variables, as the command's process sets them.
+LAUNCHERS = {"LANGADAPTER_MAVEN": "/opt/maven/bin/mvn", "LANGADAPTER_GRADLE": "/opt/gradle/bin/gradle",
+             "LANGADAPTER_BUILD_JAVA_HOME": "/opt/jdk-21"}
+
+
+def _process_with_launchers(tmp_path, monkeypatch):
+    """A process with a java on PATH and the three launcher variables set."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    java = tools / ("java.exe" if os.name == "nt" else "java")
+    java.write_text("", encoding="utf-8")
+    java.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools))
+    for name, value in LAUNCHERS.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_the_commands_example_context_takes_the_launchers_of_its_process(tmp_path, monkeypatch):
+    """The context langadapter check --example makes holds the Java build's
+    launcher variables its process sets, which a Java run reads from its
+    context's environment only."""
+    from langadapter.cli import _example
+
+    _process_with_launchers(tmp_path, monkeypatch)
+    tests = tmp_path / "project" / "src" / "test" / "java" / "demo"
+    tests.mkdir(parents=True)
+    (tests / "CalcTest.java").write_text("class CalcTest {}\n", encoding="utf-8")
+    (tmp_path / "project" / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+    example = _example("java", tmp_path / "project")
+    assert {name: example.context.environment.get(name) for name in LAUNCHERS} == LAUNCHERS
+
+
+def test_the_commands_check_without_an_example_takes_them_too(tmp_path, monkeypatch):
+    """langadapter check without --example makes a context of its current
+    directory, under the same rule."""
+    made = []
+
+    class Adapter:
+        def operation_capabilities(self):
+            return ()
+
+        def execution_setup_issue(self):
+            return ""
+
+    monkeypatch.setattr(check, "create", lambda language, context: made.append(context) or Adapter())
+    _process_with_launchers(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    check._supported("java", Adapter, None, False)
+    assert {name: made[0].environment.get(name) for name in LAUNCHERS} == LAUNCHERS
 
 
 def _toy_example(tmp_path, **fields):
@@ -617,10 +669,10 @@ def test_an_extension_that_adds_a_metric_provider_is_named_with_it(tmp_path, mon
                           "long_lines."), first
 
 
-def test_a_setting_of_an_unknown_kind_is_a_problem_of_the_check(tmp_path, monkeypatch, capsys,
-                                                                registry_kept):
-    """The check names a project setting whose kind is none of the four and
-    exits 1."""
+def test_a_setting_of_an_unknown_kind_stops_the_check_at_its_extension(tmp_path, monkeypatch,
+                                                                       capsys, registry_kept):
+    """An extension whose project setting has a kind that is none of the four
+    does not load: the check names the setting and exits 2."""
     from langadapter.cli import main
 
     (tmp_path / "onefile.py").write_text(
@@ -628,11 +680,10 @@ def test_a_setting_of_an_unknown_kind_is_a_problem_of_the_check(tmp_path, monkey
         + '    project_settings = (ProjectSetting("node", "The node program", "program"),)\n'
           '\n\nlangadapter_language = OneFileAdapter\n', encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    assert main(["check", "onefile", "--extension", "onefile.py"]) == 1
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[lines.index("Problems:") + 1] == (
-        "  project_settings: the kind 'program' of node is not path, executable, choice or "
-        "text")
+    assert main(["check", "onefile", "--extension", "onefile.py"]) == 2
+    assert capsys.readouterr().err == (
+        "langadapter check: item: onefile.py: InvalidRequest: kind: the kind 'program' of "
+        "node is not path, executable, choice or text\n")
 
 
 def test_an_adapter_class_not_named_is_said_with_the_line_it_lacks(tmp_path, monkeypatch, capsys,

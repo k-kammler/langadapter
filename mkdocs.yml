@@ -53,6 +53,7 @@ nav:
       - C projects: guide/c.md
       - Containers: guide/containers.md
       - Mutation sessions: guide/mutation-sessions.md
+      - Excluded items: guide/excluded-items.md
       - Timing: guide/timing.md
       - Source analysis: guide/source-analysis.md
       - Settings: guide/settings.md

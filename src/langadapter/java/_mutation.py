@@ -59,12 +59,13 @@ class MutationSession(CommonMutationSession):
         self.adapter = adapter
         reason = adapter._context_issue() or adapter._runtime_refusal()
         setup_issue = adapter.execution_setup_issue()
-        missing = (adapter.context.interpreter is None or adapter.context.interpreter.path is None
-                   or bool(setup_issue))
-        outcome = Outcome.UNSUPPORTED if reason else Outcome.MISSING_SETUP if missing else Outcome.COMPLETED
+        missing = adapter._runtime_missing()
+        outcome = (Outcome.UNSUPPORTED if reason else Outcome.MISSING_SETUP if missing or setup_issue
+                   else Outcome.COMPLETED)
         super().__init__(workers_requested=workers,
                          workers_started=workers if outcome is Outcome.COMPLETED else 0,
-                         outcome=outcome, reason=reason or setup_issue or ("no project runtime is available" if missing else ""))
+                         outcome=outcome,
+                         reason=reason or setup_issue or (adapter._runtime_missing_reason() if missing else ""))
         self._main_classes: Tuple[str, ...] = ()
         self._prepared = None
         self._target_failure = None
@@ -320,10 +321,6 @@ class MutationSession(CommonMutationSession):
                 "tests_run": record.tests_run}
             if record.status == "KILLED" and not killers:
                 row["unresolved"] = True
-            if not record.killers_complete:
-                # Every killer was asked for, but only the first is known
-                # (_pit.with_every_killer).
-                row["killers_incomplete"] = True
             mutants.append(Mutant(
                 key=mutant_key(relative, record.mutator, occurrence,
                                record.line, None, diff),

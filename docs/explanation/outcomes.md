@@ -16,7 +16,7 @@ coverage or success.
 | `test_failures` | The suite ran and at least one test failed or raised an error. |
 | `no_tests` | Nothing was collected. |
 | `collection_failed` | An error during collection stopped the run before its tests ran. |
-| `timed_out` | The operation reached its timeout. |
+| `timed_out` | The operation reached its timeout, and the command it stopped ended. A timeout whose stopped command may still run is raised instead, as the paragraph above says. |
 | `infrastructure_failure` | A tool crashed, its report is unreadable, a session or file it needs is gone, or an instrument check failed. |
 | `unsupported` | The language, engine or context does not provide the operation. |
 | `missing_setup` | A tool or file the operation needs is absent from the project environment. |

@@ -1,5 +1,5 @@
-"""Source operations on test files and what they report, pooled staging,
-source metrics, and the text helpers the languages share.
+"""Source operations on test files and what they report, source metrics,
+and the text helpers the languages share.
 
 Every edit of ``adapter.sources`` (``langadapter.capabilities.SOURCE_EDITS``)
 returns a ``SourceResult`` whose status (``APPLIED`` and the constants after
@@ -10,13 +10,10 @@ definitions without running the project, returns
 source that does not parse. The project's runtime may still reject a
 normalized source.
 
-A pool (``StagedPool``) stages the test files of several suites as one suite
-under names no other suite uses, and maps each staged file, test and killer
-back to its suite's slot and standalone identity. ``MetricRegistry`` merges
-the values of registered metric providers per scope. ``STANDARD_METRICS``
-names the metrics any language may report, each with the operation of
-``adapter.sources`` that reports it. The merge repairs share
-one naming policy: the first source keeps a name, a later differing
+``MetricRegistry`` merges the values of registered metric providers per
+scope. ``STANDARD_METRICS`` names the metrics any language may report, each
+with the operation of ``adapter.sources`` that reports it. The merge repairs
+share one naming policy: the first source keeps a name, a later differing
 declaration takes ``fresh_name``, a binding that cannot be renamed is a
 conflict the caller's ``Choose`` decides, and every rewrite goes through
 ``apply_edits``. ``rows`` and ``lines`` split lines where tree-sitter and the
@@ -26,7 +23,7 @@ bound a tool's output for a result.
 from __future__ import annotations
 
 import enum
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from typing import (
     Dict,
     Generic,
@@ -38,7 +35,6 @@ from typing import (
     List,
     Mapping,
     Sequence,
-    Set,
     Protocol,
     Callable,
     Collection,
@@ -46,11 +42,7 @@ from typing import (
 )
 from langadapter.errors import InvalidRequest
 from langadapter._lizard import code_lines_and_complexities as code_lines_and_complexities
-import hashlib
 import re
-from pathlib import Path, PurePosixPath
-from langadapter.suites import Suite, TestId
-from langadapter.outcomes import _relative_posix_path
 import math
 import subprocess
 import threading
@@ -386,240 +378,6 @@ class PolicyReport:
     detail: str = ""
     error_line: int = 0
     error_column: int = 0
-
-
-#: A slot name: it becomes part of file and type names in every language.
-_SLOT = re.compile(r"[A-Za-z0-9_]+\Z")
-
-
-def _relative(path: str, field: str) -> str:
-    if not _relative_posix_path(path) or ".." in PurePosixPath(path).parts:
-        raise InvalidRequest(field, f"must be a relative POSIX path inside the suite: {path!r}")
-    return PurePosixPath(path).as_posix()
-
-
-@dataclass(frozen=True)
-class PoolMember:
-    """One test file of a suite to pool. ``slot`` names the suite (letters,
-    digits and underscores), ``name`` is the file's path in the suite's
-    standalone run, relative to its root, and ``source`` is its text."""
-
-    slot: str
-    name: str
-    source: str
-
-    def validate(self) -> None:
-        """Refuse a slot that is not letters, digits and underscores, a name
-        that is no relative POSIX path inside the suite, or a source that is
-        no text, with ``InvalidRequest``."""
-        if not isinstance(self.slot, str) or not _SLOT.match(self.slot):
-            raise InvalidRequest("members.slot",
-                                 f"must be letters, digits and underscores: {self.slot!r}")
-        _relative(self.name, "members.name")
-        if not isinstance(self.source, str):
-            raise InvalidRequest("members.source", "must be text")
-
-
-@dataclass(frozen=True)
-class StagedFile:
-    """One pooled test file: its suite's ``slot``, its ``original`` path in
-    the suite's standalone run, its ``path`` in the pool, the text that runs
-    there and the top-level types renamed in it as (original, staged) pairs
-    (none for Python). ``self_references`` lists where the file refers to its
-    own module or class name in a way the staged name changes at run time (a
-    name in a string or read at run time, an import of its own class): its
-    verdicts in the pool may then differ from its standalone run."""
-
-    slot: str
-    original: str
-    path: str
-    source: str
-    renamed: Tuple[Tuple[str, str], ...] = ()
-    self_references: Tuple[str, ...] = ()
-
-    @property
-    def sha256(self) -> str:
-        """The SHA-256 of the staged text, UTF-8 encoded."""
-        return hashlib.sha256(self.source.encode("utf-8")).hexdigest()
-
-
-@dataclass(frozen=True)
-class StagedPool:
-    """The pooled suite's test files, in member order, and the setup files
-    every suite shares, as (relative path, text) pairs staged unchanged."""
-
-    files: Tuple[StagedFile, ...]
-    setup: Tuple[Tuple[str, str], ...] = ()
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "files", tuple(self.files))
-        object.__setattr__(self, "setup", tuple(self.setup))
-
-    @property
-    def slots(self) -> Tuple[str, ...]:
-        """The slots, in member order."""
-        return tuple(dict.fromkeys(f.slot for f in self.files))
-
-    def staged(self, slot: str) -> Tuple[StagedFile, ...]:
-        """The files of ``slot``."""
-        files = tuple(f for f in self.files if f.slot == slot)
-        if not files:
-            raise InvalidRequest("slot", f"no suite is staged as {slot!r}")
-        return files
-
-    def write(self, root: str) -> Suite:
-        """Write the pooled files as given, line endings included, below the
-        existing directory ``root`` and return the pooled suite."""
-        base = Path(root)
-        if not base.is_dir():
-            raise InvalidRequest("root", f"no directory at {root}")
-        for path, text in [(f.path, f.source) for f in self.files] + list(self.setup):
-            target = base / PurePosixPath(path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(text.encode("utf-8"))
-        return Suite(str(base), tuple(f.path for f in self.files),
-                     tuple(path for path, _ in self.setup))
-
-    def slot_of(self, path: str) -> Optional[str]:
-        """The slot of the pooled file ``path`` (relative POSIX), or None."""
-        return next((f.slot for f in self.files if f.path == path), None)
-
-    def original_test(self, test: TestId) -> Tuple[str, TestId]:
-        """The slot of the pooled run's ``test`` and the test as the slot's
-        standalone run identifies it."""
-        slot = self.slot_of(test.file)
-        if slot is None:
-            raise InvalidRequest("test", f"{test} is none of the pooled files")
-        staged = next(f for f in self.files if f.path == test.file)
-        return slot, TestId(staged.original, self._names(slot, test.qualname),
-                            test.params, self.original_text(test.text, slot))
-
-    def slot_of_killer(self, killer: str) -> Optional[str]:
-        """The slot whose file or type a killer as the engine printed it
-        names, or None when it names none or more than one."""
-        found = {f.slot for f in self.files
-                 if _mentions(killer, PurePosixPath(f.path).name, path=True)
-                 or any(_mentions(killer, staged) for _, staged in f.renamed)}
-        return found.pop() if len(found) == 1 else None
-
-    def original_text(self, text: str, slot: str) -> str:
-        """``text`` (a test id or a killer as the engine printed it) with the
-        pooled names of ``slot`` written as its standalone run names them."""
-        for staged in self.staged(slot):
-            text = _replace(text, staged.path, staged.original, path=True)
-            text = _replace(text, PurePosixPath(staged.path).name,
-                            PurePosixPath(staged.original).name, path=True)
-            for original, renamed in staged.renamed:
-                text = _replace(text, renamed, original)
-        return text
-
-    def killed_by(self, kill_matrix: Mapping[str, Any], slot: str) -> Set[Any]:
-        """The ids of the mutants a named killer of ``slot`` killed in the
-        pooled run's saved ``kill_matrix``."""
-        self.staged(slot)
-        return {row.get("id") for row in kill_matrix.get("mutants") or ()
-                if any(self.slot_of_killer(str(killer)) == slot for killer in _killers(row))}
-
-    def derive(self, kill_matrix: Mapping[str, Any], slot: str, *,
-               covered_lines: Iterable[int]) -> Dict[str, Any]:
-        """The kill matrix of ``slot`` derived from the pooled run's saved
-        ``kill_matrix`` by ``langadapter.mutation.restrict_kill_matrix``,
-        keeping the mutants the slot's tests killed (``killed_by``) and
-        ``covered_lines``, the target lines they cover. A row that stays
-        killed names only the slot's killers and killing tests, as its
-        standalone run names them. The result is marked derived, with
-        ``pool_slot``. It equals the standalone run only when the slot's
-        tests behave in the pool as alone and the pooled run recorded every
-        killing test (attribution ``all``)."""
-        from langadapter.mutation import DETECTED_STATUSES, restrict_kill_matrix
-
-        derived = restrict_kill_matrix(kill_matrix, kept_killed_ids=self.killed_by(kill_matrix, slot),
-                                       kept_lines=set(covered_lines))
-        for row in derived["mutants"]:
-            own = [self.original_text(str(killer), slot) for killer in _killers(row)
-                   if self.slot_of_killer(str(killer)) == slot]
-            tests = [asdict(self.original_test(TestId(**test))[1])
-                     for test in row.pop("killing_tests", ()) if self.slot_of(test["file"]) == slot]
-            row.pop("unmatched_killers", None)
-            if row.get("status") in DETECTED_STATUSES:
-                row["killers"] = own
-                row["killer"] = own[0] if own else None
-                if own:
-                    row["killing_tests"] = tests
-        derived["derived"]["pool_slot"] = slot
-        return derived
-
-    def _names(self, slot: str, qualname: str) -> str:
-        renames = {staged: original for f in self.staged(slot) for original, staged in f.renamed}
-        return ".".join(renames.get(part, part) for part in qualname.split("."))
-
-
-def _killers(row: Mapping[str, Any]) -> Tuple[Any, ...]:
-    return tuple(row.get("killers") or ([row["killer"]] if row.get("killer") else ()))
-
-
-def _bounded(name: str, *, path: bool) -> "re.Pattern[str]":
-    # The name alone, not inside a longer identifier (for a file name, path
-    # component). A type name may follow its package's dot.
-    before = r"(?<![\w.-])" if path else r"(?<!\w)"
-    return re.compile(before + re.escape(name) + r"(?!\w)")
-
-
-def _mentions(text: str, name: str, *, path: bool = False) -> bool:
-    return bool(_bounded(name, path=path).search(text))
-
-
-def _replace(text: str, old: str, new: str, *, path: bool = False) -> str:
-    if old == new:
-        return text
-    return _bounded(old, path=path).sub(lambda _: new, text)
-
-
-def check_members(members: Sequence[PoolMember]) -> Tuple[PoolMember, ...]:
-    """Validate the members of a pool: at least one, each valid, no file
-    named twice within one slot."""
-    if isinstance(members, (str, bytes)) or not isinstance(members, Iterable):
-        raise InvalidRequest("members", "must be a sequence of PoolMember values")
-    members = tuple(members)
-    if not members:
-        raise InvalidRequest("members", "must name at least one suite file")
-    seen: Dict[Tuple[str, str], int] = {}
-    for member in members:
-        if not isinstance(member, PoolMember):
-            raise InvalidRequest("members", "must hold PoolMember values")
-        member.validate()
-        key = (member.slot, PurePosixPath(member.name).as_posix())
-        if key in seen:
-            raise InvalidRequest("members", f"slot {member.slot} names {member.name} twice")
-        seen[key] = 1
-    return members
-
-
-def check_setup(setup: Sequence[Tuple[str, str]]) -> Tuple[Tuple[str, str], ...]:
-    """Validate the shared setup files: (relative path, text) pairs."""
-    if isinstance(setup, (str, bytes)) or not isinstance(setup, Iterable):
-        raise InvalidRequest("setup", "must be a sequence of (path, text) pairs")
-    pairs: List[Tuple[str, str]] = []
-    for item in setup:
-        if not isinstance(item, tuple) or len(item) != 2 or not isinstance(item[1], str):
-            raise InvalidRequest("setup", "must be a sequence of (path, text) pairs")
-        pairs.append((_relative(item[0], "setup"), item[1]))
-    paths = [path for path, _ in pairs]
-    repeated = sorted({path for path in paths if paths.count(path) > 1})
-    if repeated:
-        raise InvalidRequest("setup", f"names a file twice: {', '.join(repeated)}")
-    return tuple(pairs)
-
-
-def unique_paths(pool: StagedPool, *, by_name: bool) -> Optional[str]:
-    """None when the pool's files and setup files have distinct paths (and,
-    with ``by_name``, distinct file names), else the reason."""
-    paths = [f.path for f in pool.files] + [path for path, _ in pool.setup]
-    keys = [PurePosixPath(p).name if by_name else p for p in paths]
-    repeated = sorted({key for key in keys if keys.count(key) > 1})
-    if repeated:
-        return f"the pooled files would share the name(s) {', '.join(repeated)}"
-    return None
 
 
 def _text(value, field, *, optional=False):

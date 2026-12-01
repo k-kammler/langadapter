@@ -31,12 +31,12 @@ _VALUED = frozenset({
 _SOURCES = (".c",)
 _OBJECTS = (".o", ".os", ".lo")
 _ARCHIVES = (".a",)
-_SHARED = re.compile(r"\.so(\.\d+)*$")
+_SHARED = re.compile(r"\.so(\.\d+)*$|\.dylib$")
 
 
 def is_link_input(value: str) -> bool:
     """Whether a link command's operand is an object (.o, .os, .lo), an
-    archive or a shared library."""
+    archive or a shared library (.so, .dylib)."""
     return not value.startswith("-") and (value.endswith(_OBJECTS + _ARCHIVES)
                                           or _SHARED.search(value) is not None)
 

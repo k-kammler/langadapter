@@ -21,6 +21,10 @@ from langadapter.errors import (
     RegistrationConflict, SourceReadError, UnsupportedLanguage,
 )
 from langadapter.cancellation import CancelScope
+from langadapter.exclusions import (
+    ExcludedBranch, ExcludedItems, ExcludedItemsRequest, ExcludedLine, ExcludedMutant,
+    RemainingCoverage,
+)
 from langadapter.outcomes import (
     ExecutionIdentity, FileIdentity, InstrumentIdentity, ObservationIdentity, ToolchainIdentity,
     Outcome,
@@ -52,12 +56,13 @@ register(_PythonAdapter.language, _PythonAdapter.file_extensions, _PythonAdapter
 register(_JavaAdapter.language, _JavaAdapter.file_extensions, _JavaAdapter)
 register(_CAdapter.language, _CAdapter.file_extensions, _CAdapter)
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__", "Availability", "LangAdapter", "BranchItem", "CancelScope", "Capability",
     "CapabilityReport", "ContainerExecution", "CrashItem", "create",
-    "Environment",
+    "Environment", "ExcludedBranch", "ExcludedItems", "ExcludedItemsRequest", "ExcludedLine",
+    "ExcludedMutant",
     "EvidenceItem", "ExecutionIdentity", "Extension", "ExtensionFoundOnlyByImport", "FileIdentity",
     "InstrumentIdentity",
     "Interpreter", "InvalidRequest", "KillItem", "language_for", "load_extension",
@@ -68,7 +73,8 @@ __all__ = [
     "parse_token", "ProjectContext",
     "ProvisioningRequest", "register", "Registration", "registration",
     "ProjectInputSelection",
-    "ProjectSetupItem", "ProjectSetupReport", "ProjectSetupRequest", "resolve_extension",
+    "ProjectSetupItem", "ProjectSetupReport", "ProjectSetupRequest", "RemainingCoverage",
+    "resolve_extension",
     "inspect_project", "verify_project",
     "PreparedProject", "prepare_project",
     "RegistrationConflict", "SourceObservation", "SourceOperations", "SourceReadError", "SourceStatus", "Suite", "TestFrameworkConfig", "TestId",

@@ -1,11 +1,13 @@
 """Stopping a process ends the processes it started: a looping grandchild
 does not outlive the stop, also on Windows, where in a virtual environment
 it runs under the interpreter's launcher."""
+import gc
 import io
 import os
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -226,6 +228,36 @@ def test_a_supervised_command_is_timed_without_its_supervisor():
     outside = time.perf_counter() - start
     assert done.returncode == 0
     assert 0.3 <= done.native_elapsed_s < outside
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the Linux supervisor owns the helper's pipes")
+def test_a_failed_close_after_the_supervisor_ended_leaves_no_unclosed_pipe(tmp_path, monkeypatch):
+    """A supervised command whose close fails after its supervisor ended,
+    here on a failed lease renewal, keeps its owner for a later close and
+    closes the supervisor's pipes: collected, the owner leaves no unclosed
+    file."""
+    from langadapter import _linux_command
+
+    renew = _linux_command._Control.pulse
+
+    def pulse(control):
+        if control.generation:
+            raise OSError("the lease renewal failed")
+        renew(control)
+
+    monkeypatch.setattr(_linux_command._Control, "pulse", pulse)
+    unraisable = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+    with pytest.raises(OSError, match="the lease renewal failed") as caught:
+        _process_tree.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=120,
+                          parent=str(tmp_path), receipt_parent=str(tmp_path))
+    owner = caught.value._langadapter_linux_command
+    assert owner.helper.returncode == 0 and not owner._closed
+    del owner, caught
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        gc.collect()
+    assert [str(hook.exc_value) for hook in unraisable] == []
 
 
 @pytest.mark.skipif(sys.platform == "linux", reason="only Linux commands are supervised")

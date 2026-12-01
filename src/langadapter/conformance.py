@@ -23,7 +23,7 @@ import os
 from pathlib import Path
 from typing import List, Mapping, Optional, Tuple
 
-from langadapter.adapter import LangAdapter, _unknown_setting_kinds
+from langadapter.adapter import LangAdapter
 from langadapter.capabilities import CAPABILITIES, OPERATION_NAMES, CapabilityReport
 from langadapter.context import ProjectContext
 from langadapter.errors import InvalidRequest, UnsupportedLanguage
@@ -72,7 +72,6 @@ def check_adapter(example: AdapterExample) -> Tuple[str, ...]:
     - the registration claims the suite's files
     - ``create`` returns an adapter of the language bound to the context
     - ``support`` is a ``LanguageSupport``, ``profile()`` a ``VersionProfile``
-    - each of ``project_settings`` has one of the four kinds of ``ProjectSetting``
     - an adapter that prunes collection breakers declares ``collection_unit``,
       removes the example's breaker and leaves a pruned source unchanged
     - the operation report lists every operation once, in order, with a reason
@@ -80,7 +79,8 @@ def check_adapter(example: AdapterExample) -> Tuple[str, ...]:
     - a suite run answers consistently (counts, an outcome for a test of every
       declared file, the overall outcome, expected outcomes), or unsupported
     - ``provides_timeout_journal`` is a bool, and if true, a journal run is as consistent
-    - coverage is measured where available and refused where not
+    - coverage is measured where available and refused where not, and the
+      coverage of ``coverage_target`` names its statements
     - each of the language's own metric providers (``metric_providers``)
       gives every file metric a value for the example's first test file
     - setup inspection returns a report over the same operations, given the
@@ -109,7 +109,6 @@ def check_adapter(example: AdapterExample) -> Tuple[str, ...]:
         return (*problems, "declaration: support must be a LanguageSupport (langadapter.versions)")
     if not isinstance(adapter.profile(), VersionProfile):
         return (*problems, "declaration: profile() must return a VersionProfile")
-    problems.extend(_unknown_setting_kinds(adapter.project_settings))
 
     operations = adapter.operation_capabilities()
     if tuple(item.name for item in operations) != OPERATION_NAMES:
@@ -242,9 +241,20 @@ def _suite_run_problems(run, example: AdapterExample, *, coverage: bool,
             problems.append(f"{label}: {test} was {run.outcome_of(test)}, expected {expected}")
     if coverage and run.coverage is None:
         problems.append("coverage run: a completed coverage run must carry its coverage observation")
+    elif coverage:
+        problems.extend(_coverage_without_statements(run, example.coverage_target))
     if not coverage and run.coverage is not None:
         problems.append("suite run: coverage was measured without a coverage target")
     return problems
+
+
+def _coverage_without_statements(run: SuiteRun, target: Optional[str]) -> List[str]:
+    """A problem when ``run``'s coverage of ``target`` names no statements:
+    the example's coverage target is a source file with code."""
+    if run.coverage is None or run.coverage.statements:
+        return []
+    return [f"coverage run: the coverage of {target} holds no statements. A coverage target "
+            "is a source file with code, and its coverage names that code's statements"]
 
 
 #: The outcomes of a tool's run that measured nothing because the adapter or
@@ -262,8 +272,9 @@ def compare_runs(example: AdapterExample) -> Tuple[str, ...]:
     passes, so each difference is named: a test another run gives another
     outcome, a run that refuses a suite the normal run passes or measures
     one it fails, a tool that names other tests as stopping it. A tool the
-    adapter or the context does not offer is skipped. An empty tuple means
-    none was found."""
+    adapter or the context does not offer is skipped. A coverage run whose
+    coverage of the target holds no statements is named too. An empty tuple
+    means none was found."""
     adapter = create(example.language, example.context)
     supported = {item.name for item in adapter.operation_capabilities() if item.supported}
     if "tests.run_suite" not in supported:
@@ -282,6 +293,7 @@ def compare_runs(example: AdapterExample) -> Tuple[str, ...]:
     coverage = adapter.tests.run_suite(replace(request, coverage_target=target))
     if coverage.outcome not in _NOT_OFFERED:
         problems.extend(_verdict_problems("coverage run", verdicts, coverage))
+        problems.extend(_coverage_without_statements(coverage, target))
     if "tests.per_test_evidence" in supported:
         evidence = adapter.tests.per_test_evidence(
             PerTestEvidenceRequest(example.suite, target, example.timeout_s))

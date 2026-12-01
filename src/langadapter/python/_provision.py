@@ -15,6 +15,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, List, Mapping, Optional, Sequence
 
 from langadapter import _process_tree
+from langadapter._execution_scope import reraise_unresolved, unresolved_command
 from langadapter.errors import InvalidRequest
 
 #: The file in a provisioned environment that records its inputs.
@@ -55,7 +56,10 @@ def provision(version: str, requirements: Optional[str], *, store: Path, name: s
     InvalidRequest naming its setting, as is a ``name`` that is not one plain
     directory name, so no path outside ``store`` is made or removed. A uv command
     that fails or does not finish in time, which removes the half-made
-    environment, and a lock left by another process are RuntimeErrors."""
+    environment, and a lock left by another process are RuntimeErrors. A uv
+    command stopped at the time limit that may still run raises its timeout,
+    which names the command, and keeps the environment and its lock, so a
+    later provisioning of it waits and then names the lock to remove."""
     # Windows path rules read both separators and a drive on every system.
     if name in ("", "..") or PureWindowsPath(name).name != name:
         raise InvalidRequest("name", f"must be one plain directory name, not {name!r}")
@@ -95,6 +99,8 @@ def provision(version: str, requirements: Optional[str], *, store: Path, name: s
                     f"timed out waiting for another process to finish provisioning "
                     f"{venv_dir}. Remove the stale lock {lock} if no provisioning is running")
             time.sleep(2)
+    # Kept while a stopped uv may still run.
+    keep_lock = False
     try:
         # Another process may have finished while this one waited.
         if _made(marker, venv_python, wanted):
@@ -121,6 +127,9 @@ def provision(version: str, requirements: Optional[str], *, store: Path, name: s
                                          text=True, env=env, cwd=cwd)
                 failure = f"failed (uv exit {done.returncode})" if done.returncode else None
             except subprocess.TimeoutExpired as error:
+                # uv may still run and write the environment: raised, kept.
+                keep_lock = unresolved_command(error) is not None
+                reraise_unresolved(error)
                 # It carries the output read until the command was stopped.
                 done = cause = error
                 failure = (f"did not finish within the {PROVISION_SECONDS} s that a "
@@ -133,10 +142,11 @@ def provision(version: str, requirements: Optional[str], *, store: Path, name: s
         log(f"environment ready: {venv_python}")
         return str(venv_python)
     finally:
-        try:
-            os.rmdir(lock)
-        except OSError:
-            pass
+        if not keep_lock:
+            try:
+                os.rmdir(lock)
+            except OSError:
+                pass
 
 
 def _made(marker: Path, python: Path, wanted: dict) -> bool:

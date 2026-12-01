@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import math
 import subprocess
+import sys
 import time
 from langadapter.errors import InvalidRequest
+from langadapter._environment import launch_environment
 import os
 import posixpath
 import re
@@ -232,10 +234,65 @@ def _version(text: str) -> Optional[str]:
     return version
 
 
-def read(path: str) -> Optional[Jdk]:
+#: Apple's java launcher on macOS. It runs the JDK that the JAVA_HOME of its
+#: environment names, else the one ``JAVA_HOME_TOOL`` prints.
+APPLE_LAUNCHER = "/usr/bin/java"
+
+#: The macOS tool that prints the home of the JDK Apple's launcher runs.
+JAVA_HOME_TOOL = "/usr/libexec/java_home"
+
+
+def _platform() -> str:
+    """This host's ``sys.platform``, read through this function so that a
+    test can set it."""
+    return sys.platform
+
+
+def apple_launcher(path: str) -> bool:
+    """Whether ``path`` is Apple's java launcher on macOS."""
+    return _platform() == "darwin" and os.path.normpath(path) == os.path.normpath(APPLE_LAUNCHER)
+
+
+def _launched(path: str, environment: Optional[Mapping[str, str]]) -> str:
+    """``path``, or for Apple's launcher the home of the JDK it runs in a
+    command's environment from ``environment`` (``launch_environment``): the
+    one its JAVA_HOME names, else the one ``JAVA_HOME_TOOL`` prints, else
+    ``path`` itself. The launcher does not run."""
+    if not apple_launcher(path):
+        return path
+    env = launch_environment(environment)
+    named = _read(env["JAVA_HOME"]) if env.get("JAVA_HOME") else None
+    if named is not None:
+        return named.home
+    try:
+        done = subprocess.run([JAVA_HOME_TOOL], env=env, capture_output=True, text=True,
+                              timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        reraise_unresolved(exc)
+        return path
+    return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else path
+
+
+def missing(path: str) -> str:
+    """Why a context whose java is ``path`` has no JDK."""
+    if apple_launcher(path):
+        return (f"{path} is Apple's java launcher, and it runs no JDK: the JAVA_HOME of the "
+                f"context's environment names none, and {JAVA_HOME_TOOL} prints none. "
+                f"{JAVA_HOME_TOOL} -V lists the installed JDKs. Install one, or select one "
+                "by its home")
+    return f"no JDK at {path!r}"
+
+
+def read(path: str, environment: Optional[Mapping[str, str]] = None) -> Optional[Jdk]:
     """The JDK at ``path``, its home or its ``java`` executable, from the
     home's ``release`` file, or None when ``path`` is not a JDK. A macOS JDK
-    bundle (``<name>.jdk``) has its home in ``Contents/Home``."""
+    bundle (``<name>.jdk``) has its home in ``Contents/Home``. Apple's
+    launcher is the JDK it runs with ``environment``, a context's
+    (``_launched``)."""
+    return _read(_launched(path, environment))
+
+
+def _read(path: str) -> Optional[Jdk]:
     candidate = Path(path)
     if _host.started_file(path):
         candidate = candidate.parent.parent

@@ -1,6 +1,6 @@
 """The two observations of a consumer's portability check, with real pytest:
-the leaks an instrumented run records, and a test file run as delivered,
-without the instrument and with a session seed, in its order or reversed."""
+the leaks a run records on request, and a test file run as delivered, with
+a session seed, in its order or reversed."""
 import json
 import shutil
 import subprocess
@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 import langadapter as lb
-from langadapter.errors import InvalidRequest
 from langadapter.execution import Executor
 from langadapter.outcomes import Outcome
 from langadapter.python._runs import LeakRecord, read_leak_journal
@@ -20,10 +19,6 @@ from langadapter.runs import (
     FAILED, PASSED, Leak, PerTestEvidenceRequest, SuiteRunRequest,
 )
 from langadapter.suites import TestId
-
-#: The determinism instrument as a suite delivered with it carries it.
-CARRIED_INSTRUMENT = Path(__file__).with_name("carried_instrument.txt").read_text(
-    encoding="utf-8")
 
 TARGET = ('import warnings\n\n\n'
           'class Box:\n    pass\n\n\n'
@@ -276,14 +271,15 @@ def test_library_state_left_changed_is_named(tmp_path):
 def test_no_other_run_records_even_when_the_parent_names_a_journal(
         tmp_path, monkeypatch, carry_instrument):
     """A leak journal the calling process names reaches no run that did
-    not ask for the record, also where a suite carries the instrument,
-    whose record would otherwise write into it."""
-    root, _paths = _project(tmp_path, {"test_leaks.py": LEAKS})
+    not ask for the record, also where a setup file holds an earlier
+    suite's instrument, whose record would otherwise write into it."""
+    probe = "import calc\n\n\ndef test_add():\n    assert calc.add(1, 2) == 3\n"
+    root, _paths = _project(tmp_path, {"test_add.py": probe})
     journal = tmp_path / "parent_journal.jsonl"
     monkeypatch.setenv("LANGADAPTER_LEAK_JOURNAL", str(journal))
     adapter = _public_adapter(root)
     carry_instrument(root / "tests")
-    suite = lb.Suite(str(root / "tests"), ("test_leaks.py",), ("conftest.py",))
+    suite = lb.Suite(str(root / "tests"), ("test_add.py",), ("conftest.py",))
     evidence = adapter.per_test_evidence(PerTestEvidenceRequest(
         suite=suite, target="calc.py", timeout_s=120,
         module_under_test="calc.py"))
@@ -309,28 +305,22 @@ def test_a_journal_without_its_mark_is_no_record(tmp_path):
 
 # ---- the run as delivered --------------------------------------------------
 
-def _generated_suite(tmp_path, tests, *, head_extra=""):
-    """Tests in the layout of a suite delivered with the instrument: a
-    setup file holding the import part ``_setup_test_env`` writes, then the
-    instrument."""
+def _generated_suite(tmp_path, tests, *, setup_extra=""):
+    """Tests in the layout of a generated suite: a setup file holding the
+    import part ``_setup_test_env`` writes, then ``setup_extra``."""
     root, paths = _project(tmp_path, tests)
     adapter = _adapter(root)
     _setup_test_env(adapter, str(root / "tests"), str(root))
-    conftest = root / "tests" / "conftest.py"
-    conftest.write_text(conftest.read_text(encoding="utf-8") + CARRIED_INSTRUMENT,
-                        encoding="utf-8")
-    if head_extra:
+    if setup_extra:
         conftest = root / "tests" / "conftest.py"
-        text = conftest.read_text(encoding="utf-8")
-        marker = text.index("# Deterministic random state for every test.")
-        conftest.write_text(text[:marker] + head_extra + text[marker:],
+        conftest.write_text(conftest.read_text(encoding="utf-8") + setup_extra,
                             encoding="utf-8")
     return adapter, root, paths
 
 
 def test_a_clean_file_passes_with_the_session_seed(tmp_path):
     _setup, root, _paths = _generated_suite(
-        tmp_path, {"test_clean.py": CLEAN}, head_extra=SEED_OPTION)
+        tmp_path, {"test_clean.py": CLEAN}, setup_extra=SEED_OPTION)
     suite = lb.Suite(str(root / "tests"), ("test_clean.py",), ("conftest.py",))
     run = _public_adapter(root).run_as_delivered(_request(suite, session_seed=1))
     assert run.outcome is Outcome.COMPLETED, run.output
@@ -351,6 +341,8 @@ def _container_suite(tmp_path):
         "import sys\nSETUP_FILE = __file__\n"
         "# Deterministic random state for every test.\nimport pytest\n",
         encoding="utf-8")
+    # The second part opens as earlier suites' instrument did, and the run
+    # as delivered stages it too.
     calls = []
 
     class Recording(Executor):
@@ -396,10 +388,10 @@ def _staged_setup(call) -> dict:
 
 
 def test_the_command_in_a_container(tmp_path):
-    """The run as delivered in a container: the staged file, import part and
+    """The run as delivered in a container: the staged file, setup file and
     plugin lie in the work directory, and the command runs the context's
     interpreter from the project root with the seed and the plugin's
-    directory on the import path, without the instrument's variables."""
+    directory on the import path, without a parent's module variable."""
     zone, test, calls, Recording = _container_suite(tmp_path)
     adapter = PythonAdapter(lb.ProjectContext(
         root="/testbed", interpreter=lb.Interpreter(path="/venv/bin/python"),
@@ -431,12 +423,12 @@ def test_the_command_in_a_container(tmp_path):
     assert call["plugin_dir"] in env["PYTHONPATH"]
     assert env["PYTHONPATH"].endswith(":/testbed")
     assert call["staged"] == ["conftest.py", "test_c.py"]
-    # The staged setup file runs only the import part, located at the suite
-    # setup file's path in the container's work directory.
+    # The staged setup file runs the suite's whole setup file, located at
+    # its path in the container's work directory.
     staged_setup = _staged_setup(call)
     assert staged_setup["SETUP_FILE"] == "/wz/tests/conftest.py"
     assert staged_setup["__file__"] == "staged"
-    assert "sys" in staged_setup and "pytest" not in staged_setup
+    assert "sys" in staged_setup and "pytest" in staged_setup
     assert call["plugin"] == ["_langadapter_delivered.py"]
 
 
@@ -451,30 +443,6 @@ def _public(tmp_path, tests):
 
 def _request(suite, **fields):
     return SuiteRunRequest(suite=suite, timeout_s=120, **fields)
-
-
-def test_a_carried_instrument_records_the_leaks_itself(tmp_path, carry_instrument):
-    """A suite that carries the instrument records the leaks with it, and
-    only on request. The run writes nothing beside the suite."""
-    adapter, root, suite = _public(tmp_path, {"test_leaks.py": LEAKS})
-    carry_instrument(root / "tests")
-    suite = lb.Suite(suite.root, suite.test_files, ("conftest.py",))
-    run = adapter.run_suite(_request(suite, module_under_test="calc.py",
-                                     record_leaks=True))
-    assert run.outcome is Outcome.COMPLETED, run.output
-    assert run.leaks == (
-        Leak(TestId("test_leaks.py", "test_reload",
-                    text="test_leaks.py::test_reload"),
-             rebound=("Box", "add", "make_box", "warn")),
-        Leak(TestId("test_leaks.py", "test_delete",
-                    text="test_leaks.py::test_delete"), removed=("add",)))
-    assert run.side_effects.leak_record and run.side_effects.instrument_source == "suite"
-    plain = adapter.run_suite(_request(suite, module_under_test="calc.py"))
-    assert plain.outcome is Outcome.COMPLETED and plain.leaks is None
-    assert not plain.side_effects.leak_record
-    # Nothing but the bytecode the runs write.
-    assert sorted(p.name for p in (root / "tests").iterdir()
-                  if p.name != "__pycache__") == ["conftest.py", "test_leaks.py"]
 
 
 def test_a_public_run_as_delivered_and_its_reverse(tmp_path):
@@ -597,14 +565,3 @@ def test_the_observer_imports_no_library_and_swallows_its_own_failures(tmp_path)
         module_under_test="calc.py", record_leaks=True))
     assert run.outcome is Outcome.COMPLETED and run.counts.passed == 3, run.output
     assert not marker.exists()
-
-
-def test_the_public_observations_refuse_what_they_cannot_observe(tmp_path,
-                                                                 carry_instrument):
-    """A suite that carries the instrument cannot run as delivered."""
-    adapter, root, suite = _public(tmp_path, {"test_leaks.py": LEAKS})
-    carry_instrument(root / "tests")
-    carried = lb.Suite(suite.root, suite.test_files, ("conftest.py",))
-    with pytest.raises(InvalidRequest) as refused:
-        adapter.run_suite(_request(carried, session_seed=1))
-    assert refused.value.field == "session_seed"

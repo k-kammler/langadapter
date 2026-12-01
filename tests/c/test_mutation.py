@@ -1,12 +1,16 @@
 """Mutation runs with Mull through the real GCC, gcov, clang and Mull."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
 import re
 import math
 import shutil
+import signal
+import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -20,7 +24,6 @@ from langadapter.mutation import (
     Catalogue, MutationRequest, TimeoutRule, matrix_score_percent,
 )
 from langadapter.runs import PerTestEvidenceRequest
-from langadapter.sources import PoolMember
 
 from langadapter.c import _mull, _mutation
 from langadapter.c.adapter import CAdapter
@@ -561,14 +564,22 @@ UTEST_MAIN()
 
 
 @needs_mull
-def test_killers_cut_by_the_time_limit_are_marked_incomplete(project, adapter, suite):
+def test_killers_found_before_the_time_limit_kill_the_mutant(project, adapter, suite):
     root = project("calc_make")
     run = _run(adapter(root), suite(CUT_TESTS), attribution="all", per_mutant_timeout=5)
     assert run.outcome is la.Outcome.COMPLETED, run.reason
     cut = {(m.key.operator, m.key.line): m for m in run.mutants}[("cxx_lt_to_ge", 7)]
     assert cut.status == KILLED_STATUS
-    assert cut.row.get("killers_incomplete") is True
     assert [t.qualname for t in cut.killing_tests] == ["clamp.below_the_range"]
+
+
+def test_a_kill_cut_by_the_time_limit_holds_its_killers_alone():
+    """The tests that failed before the per-mutant time ended kill the
+    mutant, and the verdict records nothing beside them."""
+    killer = la.TestId("test_calc.c", "clamp.below_the_range")
+    cut = _mutation._cut([killer], 3, by_deadline=False)
+    assert (cut.classification.status, cut.killers, cut.tests_run, cut.extra) == (
+        KILLED_STATUS, (killer,), 3, {})
 
 
 #: A test that never returns under a mutant that changes clamp(5, 0, 10),
@@ -601,13 +612,12 @@ def test_a_mutant_the_wall_clock_cuts_is_untested_not_a_timeout(project, adapter
 @needs_mull
 def test_a_mutant_the_wall_clock_cuts_keeps_the_kills_measured_before(project, adapter, suite):
     """When the run's wall clock ends a mutant's tests after one failed, that
-    test kills it, and its killers are marked incomplete."""
+    test kills it."""
     root = project("calc_make")
     run = _run(adapter(root), suite(CUT_TESTS), attribution="all", per_mutant_timeout=600,
                wall_clock_limit_s=60, catalogue=Catalogue(operators=("cxx_lt_to_ge",)))
     cut = {(m.key.operator, m.key.line): m for m in run.mutants}[("cxx_lt_to_ge", 7)]
     assert cut.status == KILLED_STATUS
-    assert cut.row.get("killers_incomplete") is True
     assert [t.qualname for t in cut.killing_tests] == ["clamp.below_the_range"]
 
 
@@ -829,7 +839,89 @@ def test_a_command_the_process_layer_cannot_settle_still_raises(project, adapter
     assert len(stalled) == 1
 
 
-def test_a_pooled_kill_of_c_tests_goes_to_its_suite(project, adapter):
+def _stopped_helper(monkeypatch, request):
+    """A storage stall in the first per-mutant test run of a real run: its
+    supervisor helper is stopped (SIGSTOP) as the run starts waiting, so the
+    run's timeout passes and the stop and the disposal fail within their
+    bounds. The stall passes (SIGCONT) ten seconds after the timeout left
+    the run, while the run goes on. Returns, for each such timeout, whether
+    its command may still run."""
+    from langadapter import _linux_command
+    from langadapter._execution_scope import unresolved_command
+
+    run_test, communicate = CAdapter._run_test, _linux_command._Command.communicate
+    state = {"armed": False, "done": False, "helper": None}
+    unresolved = []
+
+    def resume(pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGCONT)
+
+    def mutant_test(self, argv, **options):
+        if not state["done"] and any(name.startswith("cxx_") for name in options.get("env") or {}):
+            state["armed"] = state["done"] = True
+        try:
+            return run_test(self, argv, **options)
+        except subprocess.TimeoutExpired as error:
+            if state["helper"] is not None:
+                unresolved.append(unresolved_command(error) is not None)
+            raise
+        finally:
+            if state["helper"] is not None:
+                passes = threading.Timer(10, resume, (state["helper"],))
+                passes.start()
+                request.addfinalizer(lambda pid=state["helper"]: (passes.cancel(), resume(pid)))
+                state["helper"] = None
+
+    def stalled(self, input=None, timeout=None):
+        if state["armed"]:
+            state["armed"] = False
+            state["helper"] = self.helper.pid
+            os.kill(self.helper.pid, signal.SIGSTOP)
+        return communicate(self, input=input, timeout=timeout)
+
+    monkeypatch.setattr(CAdapter, "_run_test", mutant_test)
+    monkeypatch.setattr(_linux_command._Command, "communicate", stalled)
+    return unresolved
+
+
+#: A test that never returns under the mutant of LESS_THAN on line 7.
+MIDDLE_TEST = """#include "utest.h"
+#include "calc.h"
+
+UTEST(clamp, waits_for_the_middle) {
+    while (clamp(5, 0, 10) != 5) {
+    }
+}
+
+UTEST_MAIN()
+"""
+
+
+@needs_mull
+def test_a_mutants_timeout_whose_command_outlasts_its_disposal_is_settled(
+        project, adapter, suite, monkeypatch, request):
+    """A mutant's test run whose supervisor a stall stops past the run's
+    timeout and the bounds of its stop and disposal, in a prepared project's
+    use: its command is settled once the stall passed, the mutant counts as
+    timed out, and the use ends with no command left in it."""
+    unresolved = _stopped_helper(monkeypatch, request)
+    root = project("calc_make")
+    prepared = la.prepare_project(adapter(root).context, parent=str(root.parent),
+                                  receipt_parent=str(root.parent))
+    try:
+        with prepared.use() as context:
+            run = _run(CAdapter(context), suite(MIDDLE_TEST), catalogue=LESS_THAN,
+                       per_mutant_timeout=2)
+    finally:
+        prepared.close()
+    assert unresolved == [True]
+    assert run.outcome is la.Outcome.COMPLETED, run.reason
+    [timed_out] = [m for m in run.mutants if m.status == TIMEOUT_STATUS]
+    assert timed_out.row["id"] == "cxx_lt_to_ge:7:11:7:12"
+
+
+def test_a_kill_by_a_c_test_goes_to_its_suite(project, adapter):
     c = adapter(project("calc_make"))
     killer = la.TestId(file="test_calc_001.c", qualname="clamp.below_the_range")
     text = c.test_id_text(killer)
@@ -839,37 +931,50 @@ def test_a_pooled_kill_of_c_tests_goes_to_its_suite(project, adapter):
 
 
 @needs_mull
-def test_a_real_pools_kills_go_to_the_suite_whose_test_made_them(project, adapter, tmp_path):
-    """A staged pool of two suites whose tests share their names, run through
-    Mull: each kill goes to the suite whose file holds the killing test."""
+def test_each_suite_measured_alone_keeps_its_own_kills(project, adapter, tmp_path):
+    """Two suites whose tests share their names, each measured alone through
+    Mull under its own file name: each kill goes to the suite whose file
+    holds the killing test."""
     c = adapter(project("calc_make"))
     second = CLAMP_TESTS.replace("EXPECT_EQ(5L, clamp(5, 0, 10));",
                                  "EXPECT_EQ(10L, clamp(15, 0, 10));")
-    pool = c.stage_pool([PoolMember("s1", "test_calc.c", CLAMP_TESTS),
-                         PoolMember("s2", "test_calc.c", second)])
-    pool_dir = tmp_path / "pool"
-    pool_dir.mkdir()
-    run = _run(c, pool.write(str(pool_dir)), attribution="all")
-    assert run.outcome is la.Outcome.COMPLETED, run.reason
-    files = {"test_calc_s1.c": 1, "test_calc_s2.c": 2}
-    assert_pooled_kills(c, run, files, ("clamp.below_the_range", "clamp.inside_the_range"))
+    runs = [_run(c, suite, attribution="all")
+            for suite in suites_alone(tmp_path, {"test_calc_1.c": CLAMP_TESTS,
+                                                 "test_calc_2.c": second})]
+    assert [run.outcome for run in runs] == [la.Outcome.COMPLETED] * 2, [run.reason for run in runs]
+    files = {"test_calc_1.c": 1, "test_calc_2.c": 2}
+    assert_suite_kills(c, runs, files, ("clamp.below_the_range", "clamp.inside_the_range"))
 
 
-def assert_pooled_kills(adapter, run, files, qualnames):
-    """``adapter``'s pool_kills of the pooled ``run`` give each kill to the
-    suite (``files``: a pooled file's name to its suite) whose file holds the
-    killing test, and both suites kill."""
+def suites_alone(root, texts):
+    """One suite per test file of ``texts`` (its name to its text), each in
+    its own directory below ``root``."""
+    suites = []
+    for name, text in texts.items():
+        suite_dir = root / Path(name).stem
+        suite_dir.mkdir()
+        (suite_dir / name).write_text(text, encoding="utf-8")
+        suites.append(la.Suite(str(suite_dir), (name,)))
+    return suites
+
+
+def assert_suite_kills(adapter, runs, files, qualnames):
+    """``adapter``'s pool_kills of the rows of ``runs``, each a suite measured
+    alone, give each kill to the suite (``files``: a suite's file name to the
+    suite) whose file holds the killing test, and both suites kill."""
     texts = {index: {adapter.test_id_text(la.TestId(file=name, qualname=qualname))
                      for qualname in qualnames}
              for name, index in files.items()}
     expected = {}
-    for mutant in run.mutants:
-        for test in mutant.killing_tests:
-            index = files[Path(test.file).name]
-            expected.setdefault(index, {}).setdefault(adapter.test_id_text(test), set()).add(
-                f"K:{mutant.row['id']}")
+    for run in runs:
+        for mutant in run.mutants:
+            for test in mutant.killing_tests:
+                index = files[Path(test.file).name]
+                expected.setdefault(index, {}).setdefault(adapter.test_id_text(test), set()).add(
+                    f"K:{mutant.row['id']}")
     assert set(expected) == {1, 2}
-    assert adapter.pool_kills(run.to_kill_matrix(), files, texts) == expected
+    rows = {"mutants": [row for run in runs for row in run.to_kill_matrix()["mutants"]]}
+    assert adapter.pool_kills(rows, files, texts) == expected
 
 
 @needs_mull

@@ -61,8 +61,9 @@ def metadata_flow(request, tmp_path, monkeypatch):
     selected = jdk._ContainerJdk("/chosen/jdk", 21, "21.0.7") if container else jdk.Jdk(
         str(tmp_path / "native-jdk"), 17, "17.0.12")
 
-    def native_read(path):
+    def native_read(path, environment=None):
         assert not container, "container metadata must not inspect the host JDK"
+        assert environment == context.environment
         calls.append(("jdk", path))
         return selected
 
@@ -145,7 +146,7 @@ def test_capability_metadata_uses_selected_jdk_and_staged_tools(metadata_flow):
 
 def test_tool_staging_is_selected_even_with_a_readable_host_jdk(metadata_flow, monkeypatch):
     flow = metadata_flow
-    monkeypatch.setattr(jdk, "read", lambda _path: flow.selected)
+    monkeypatch.setattr(jdk, "read", lambda _path, _environment=None: flow.selected)
     report = flow.adapter.capabilities()
     assert report.outcome is lb.Outcome.COMPLETED
     assert len([c for c in flow.calls if c[0] == "staged"]) == int(flow.container)

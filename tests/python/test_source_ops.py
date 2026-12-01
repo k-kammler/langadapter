@@ -16,7 +16,6 @@ from langadapter.sources import (
     UNCHANGED,
 )
 from langadapter.suites import TestId
-from langadapter.sources import PoolMember, StagedPool
 from langadapter.python._profile import PythonProfile, library_parser
 
 SUITE = ("import pytest\n\n\n"
@@ -795,9 +794,8 @@ def test_the_public_skeleton_comparison_gives_the_structure_checks_reasons():
 
 # A source the library's parser cannot read is a reading error, never an
 # empty result: the flat methods raise ``SourceReadError``, the typed read
-# reports a parse error, and a pool member whose imports cannot be read is
-# refused. When the library's Python is older than the project's, the error
-# names both.
+# reports a parse error. When the library's Python is older than the
+# project's, the error names both.
 # tree-sitter reads it, and Python's own parser rejects it.
 UNREADABLE = "def test_a():\n    del f()\n"
 
@@ -841,16 +839,6 @@ def test_readable_sources_read_as_before(tmp_path):
     assert adapter.order_dependent_mock_warnings(source) == []
 
 
-def test_a_pool_member_whose_imports_cannot_be_read_is_refused(tmp_path, library):
-    members = (PoolMember("s1", "test_a.py", UNREADABLE), PoolMember("s2", "test_b.py", "def test_b():\n    pass\n"))
-    staged = _adapter(tmp_path).sources.stage_pool(members)
-    assert staged.status is lb.SourceStatus.PARSE_ERROR and staged.parser == library_parser()
-    assert staged.reason == ("the imports of test_a.py of suite s1 cannot be read, and the pool checks "
-                             f"that it imports no file of its own suite: {library}")
-    readable = _adapter(tmp_path).sources.stage_pool(members[1:])
-    assert readable.status is lb.SourceStatus.COMPLETED and isinstance(readable.value, StagedPool)
-
-
 def test_a_reading_error_names_both_pythons_when_the_librarys_is_older(tmp_path, monkeypatch):
     monkeypatch.setattr(PythonProfile, "library", (3, 10, 4))
     both = ("the parser of Python 3.10 cannot read the source: cannot delete function call (line 2, column 9). "
@@ -863,8 +851,6 @@ def test_a_reading_error_names_both_pythons_when_the_librarys_is_older(tmp_path,
     assert adapter.sources.duplicate_test_names(UNREADABLE).reason == both
     with pytest.raises(lb.SourceReadError, match="older than this project's Python 3.12"):
         adapter.order_dependent_mock_warnings(UNREADABLE)
-    staged = adapter.sources.stage_pool((PoolMember("s1", "test_a.py", UNREADABLE),))
-    assert staged.reason.endswith(both)
     # Without an interpreter the project's Python is unknown: the library's is named alone.
     with pytest.raises(lb.SourceReadError) as alone:
         _adapter(tmp_path).duplicate_test_names(UNREADABLE)

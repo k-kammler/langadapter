@@ -45,6 +45,26 @@ UTEST(clamp, calls_what_the_target_lacks) {
     assert "too_few_arguments" not in result.source
 
 
+@pytest.mark.parametrize("operation", ["prune_collection_breakers", "prune_unresolvable_imports"])
+def test_a_target_that_does_not_compile_leaves_the_test_text_alone(project, adapter, operation):
+    """A target that stops compiling says nothing about a test text: both
+    repairs end as an infrastructure failure and leave the text as it is."""
+    root = project("calc_make")
+    sources = adapter(root, c_target="src/calc.c").sources
+    text = _source(GOOD)
+    assert sources.prune_collection_breakers(text, timeout_s=120).status == "unchanged"
+    calc = root / "src" / "calc.c"
+    calc.write_text(calc.read_text(encoding="utf-8") + "\nlong broken(void) { return 1 }\n",
+                    encoding="utf-8")
+    result = (sources.prune_collection_breakers(text, timeout_s=120)
+              if operation == "prune_collection_breakers"
+              else sources.prune_unresolvable_imports(text))
+    assert result.status == "infrastructure_failure", result.detail
+    assert result.source == text
+    assert result.detail.startswith(
+        "the target src/calc.c does not compile with its build's flags"), result.detail
+
+
 def test_every_call_of_an_undeclared_function_goes_in_one_round(project, adapter):
     """GCC reports an implicitly declared function, such as a utest.h macro
     that does not exist, at its first call only: every test that calls it

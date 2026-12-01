@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterator, List, Optional, Tuple, Union
 
 from langadapter.adapter import SetupNote, SetupQuestion
+from langadapter.java import _env
 from langadapter.java._build import (
     BOTH_BUILDS, BOTH_BUILDS_ACTION, BUILD_FILES, build_systems, wrapper_name,
 )
@@ -27,6 +28,16 @@ def jdk_version(probe: Any, home: str) -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
+def _home_of(probe: Any, java: str) -> str:
+    """The home of the JDK whose java is ``java``: for Apple's launcher the
+    one ``_env.JAVA_HOME_TOOL`` prints, without running the launcher, else
+    the java's directory's parent. Empty when there is none."""
+    if not _env.apple_launcher(java):
+        return str(Path(java).resolve().parent.parent)
+    printed = probe.run([_env.JAVA_HOME_TOOL], 60)
+    return printed[1].strip() if printed and printed[0] == 0 else ""
+
+
 def default_jdk(probe: Any) -> Tuple[str, str]:
     """The JDK home to propose and what was looked at: JAVA_HOME, else the
     JDK of the java on PATH when it is ``OLDEST_JDK`` or later."""
@@ -36,8 +47,8 @@ def default_jdk(probe: Any) -> Tuple[str, str]:
     java = probe.which("java")
     if not java:
         return "", "JAVA_HOME is not set and no java is on PATH"
-    found = str(Path(java).resolve().parent.parent)
-    version = jdk_version(probe, found)
+    found = _home_of(probe, java)
+    version = jdk_version(probe, found) if found else None
     if version is not None and version >= OLDEST_JDK:
         return found, f"the java on PATH, JDK {version}"
     what = f"JDK {version}" if version is not None else "not a JDK this check can read"
@@ -50,7 +61,7 @@ def jdk_candidates(probe: Any) -> List[str]:
     found = [probe.environment("JAVA_HOME")]
     java = probe.which("java")
     if java:
-        found.append(str(Path(java).resolve().parent.parent))
+        found.append(_home_of(probe, java))
     return list(dict.fromkeys(path for path in found if path))
 
 

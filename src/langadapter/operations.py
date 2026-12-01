@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Callable, Iterable, Sequence, Tuple
 from langadapter.errors import InvalidRequest, SourceReadError
+from langadapter.exclusions import ExcludedItems, ExcludedItemsRequest
 from langadapter.execution import execution_identity
 from langadapter.outcomes import ObservationIdentity, ToolchainIdentity, Outcome
 from langadapter.versions import described, unknown
@@ -43,7 +44,7 @@ from langadapter.context import ContainerExecution
 from langadapter.capabilities import MUTATION_OPERATIONS, SOURCE_EDITS, SOURCE_READS, TEST_OPERATIONS
 from langadapter.sources import (
     MetricDefinition, MetricProvider, MetricRegistry, MetricScope, MetricValue, SourceMetrics,
-    STANDARD_METRICS, _StructuralProvider, PoolMember, StagedPool,
+    STANDARD_METRICS, _StructuralProvider,
     APPLIED, PARSE_ERROR, UNCHANGED, CollisionResolution, SourceObservation, SourceResult,
     SourceStatus,
     SourceValidation, StructureCheck, SOURCE_STATUSES, SuiteNormalization, TargetIdentity,
@@ -122,8 +123,9 @@ class TestOperations:
 
     def _identity(self, request) -> ObservationIdentity:
         context = self.adapter.context
+        suite = getattr(request, "suite", None)
         return ObservationIdentity(
-            target=None, suite=request.suite.identity(),
+            target=None, suite=suite.identity() if suite is not None else (),
             toolchain=ToolchainIdentity.of(described(
                 self.adapter.language or "unknown", context.runtime_version, "context")),
             instrument=None, execution=execution_identity(context))
@@ -159,6 +161,20 @@ class TestOperations:
         or tool is ``missing_setup``, both with unknown counts."""
         return self._call("run_suite", request, SuiteRunRequest, SuiteRun,
                           lambda outcome, reason: self._suite_failure(request, outcome, reason))
+
+    def excluded_items(self, request: ExcludedItemsRequest) -> ExcludedItems:
+        """The request's target's excluded lines and branches, and with an
+        engine the excluded mutants of each of its catalogues, each with the
+        rule that excludes it and its certainty. No test runs and no mutant
+        is measured. An adapter without the hook is ``unsupported``, and a
+        listing that cannot run or whose tool fails gives its outcome, each
+        with unknown items. An engine outside those the adapter names is
+        refused, as for a mutation session."""
+        if isinstance(request, ExcludedItemsRequest) and request.engine is not None:
+            self.adapter.mutations._validate_engine(request.engine)
+        return self._call("excluded_items", request, ExcludedItemsRequest, ExcludedItems,
+                          lambda outcome, reason: ExcludedItems(outcome, request.target, reason,
+                                                                self._identity(request)))
 
     def collect_suite(self, request: CollectionRequest) -> CollectionRun:
         """Collect the request's suite without running its tests. Collection
@@ -224,7 +240,7 @@ class TestOperations:
             toolchain=ToolchainIdentity.of(unknown(self.adapter.language or "unknown")),
             execution=execution_identity(context),
             build_tool=None, build_version=None, engine_version=None,
-            jvm_args=tuple(context.interpreter_flags),
+            runtime_args=tuple(context.interpreter_flags),
             runner_options=(), mode="warmed_jvm", timing_boundary="junit_launcher_execute",
             state_policy=request.state_policy, forks=request.forks,
             warmup_runs=request.warmup_runs, runs=request.runs,
@@ -664,24 +680,6 @@ class SourceOperations:
         return self._read("resolve_collisions", sources, preference=choose if preference is not None else None,
                           localize_autouse=localize_autouse, answer=answer)
 
-    def stage_pool(self, members: Sequence[PoolMember], *,
-                   setup: Sequence[Tuple[str, str]] = ()) -> SourceObservation[StagedPool]:
-        """Several suites' test files staged as one pooled suite, with the
-        way back to each suite's standalone identities (``StagedPool``).
-        ``setup`` holds the setup files every suite shares, as (relative
-        path, text) pairs. A pool the language cannot stage is an
-        observation with its reason."""
-        from langadapter.sources import check_members, check_setup
-        members = check_members(members)
-        setup = check_setup(setup)
-
-        def staged(value):
-            if not isinstance(value, StagedPool):
-                raise TypeError("native pooled staging must return StagedPool")
-            return value
-
-        return self._read("stage_pool", members, setup=setup, transform=staged)
-
     def analyze_validity(self, source: str, target: TargetIdentity) -> SourceObservation:
         """The validity policy's findings on the test source ``source`` for the
         file under test ``target`` (``PolicyReport``): the places where a
@@ -1008,11 +1006,6 @@ class MutationOperations:
         return (tuple(self.adapter.mutation_evidence_granularity)
                 if name in ("run", "per_suite") else ())
 
-    def resolution_methods(self, name: str) -> tuple[str, ...]:
-        """How the verdicts of ``run`` and ``per_suite`` are resolved:
-        ``measured``, by running the tests."""
-        return ("measured",) if name in ("run", "per_suite") else ()
-
     def _validate_engine(self, engine: str) -> None:
         if not isinstance(engine, str) or not engine.strip():
             raise InvalidRequest("engine", "must be a non-empty engine name")
@@ -1092,4 +1085,6 @@ class MutationOperations:
                 except Exception as exc:
                     raise MutationCleanupError(session, str(exc)) from exc
             raise TypeError("native opening must return the common MutationSession")
+        # Each run's target must lie in this project (``MutationSession.run``).
+        session._langadapter_project_root = self.adapter.context.root
         return session

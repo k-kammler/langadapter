@@ -44,9 +44,8 @@ def library_temporary_dir(tmp_path_factory):
 
 
 #: The determinism instrument as the conftest.py of a suite delivered before
-#: it left LangAdapter carries it, which the adapter still
-#: recognizes (``carried_instrument``) so that it loads its own journal and
-#: leak plugins beside it only once.
+#: it left LangAdapter carries it. The adapter treats it as the project's
+#: own setup file.
 CARRIED_INSTRUMENT = (Path(__file__).parent / "python" / "carried_instrument.txt").read_text(
     encoding="utf-8")
 

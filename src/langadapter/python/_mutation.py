@@ -4,8 +4,8 @@ mutation target (``SourceBackup``), and timeout and crash evidence from
 per-test journals.
 
 A per-mutant run the mutation clock kills leaves no pytest report, so the
-engine records a kill without a killer. The instrument, or else the journal
-plugin, streams a flushed journal for every per-mutant run (a header with the
+engine records a kill without a killer. The journal plugin streams a
+flushed journal for every per-mutant run (a header with the
 mutated module's SHA-1, a line per test start and report, an end line on a
 normal exit), so the killed run's unended block still shows what it was
 doing. Blocks pair with mutants by the SHA-1 of the module's text read as
@@ -321,7 +321,8 @@ def parse_journal(text: str) -> List[Dict]:
     success (0) and test failure (1) from its other exits. Timeout attribution
     uses only unended blocks. ``hung`` is the last started test that did not
     end: at its teardown report where the session's first line says so, else
-    (the journal of an instrument a suite carries) at any report written."""
+    (a journal in the older form, which a setup file's own hooks may write)
+    at any report written."""
     blocks: List[Dict] = []
     cur: Optional[Dict] = None
     for raw in text.splitlines():

@@ -1,6 +1,6 @@
 """The C adapter's setup check, and its refusal on a system other than Linux
-in every report: operations, the capability probe, the setup checks and
-`langadapter check c`."""
+and macOS in every report: operations, the capability probe, the setup
+checks and `langadapter check c`."""
 from __future__ import annotations
 
 import os
@@ -16,19 +16,21 @@ from langadapter.runs import SuiteRunRequest
 
 from conftest import needs_gcc
 
-#: The refusal on Windows names WSL, elsewhere only Linux.
-LINUX_ONLY = "the C adapter runs on Linux only in this version"
-WINDOWS = LINUX_ONLY + ", on Windows in WSL"
+#: The refusal on Windows names WSL, on another system only Linux and macOS.
+OTHER = "the C adapter runs on Linux and macOS in this version"
+WINDOWS = OTHER + ", on Windows in WSL"
 
 
 @pytest.fixture
 def elsewhere(monkeypatch):
     """The refusal this system gives: on Windows itself its own, else as on
-    macOS (sys.platform darwin)."""
+    FreeBSD, through the adapter's function of the system."""
+    from langadapter.c import _toolchain
+
     if sys.platform == "win32":
         return WINDOWS
-    monkeypatch.setattr(sys, "platform", "darwin")
-    return LINUX_ONLY
+    monkeypatch.setattr(_toolchain, "system", lambda: "freebsd")
+    return OTHER
 
 
 def _project(tmp_path):
@@ -55,6 +57,33 @@ def test_off_linux_every_run_and_probe_names_the_system_first(tmp_path, elsewher
     assert backed and {o.reason for o in backed} == {elsewhere}
 
 
+@pytest.mark.parametrize("compiler, reason", [
+    ("", "no C compiler was found (set c_compiler or CC, or put gcc on PATH)"),
+    (sys.executable, "no project runtime is available"),
+])
+def test_on_linux_a_context_without_a_compiler_names_the_one_in_reach(
+        tmp_path, monkeypatch, compiler, reason):
+    """On Linux a context that names no compiler gives, in a run, the
+    capability probe and each operation that runs a tool, the reason of the
+    setup check when no compiler is in reach, and the missing runtime when
+    the context only leaves out the one in reach."""
+    from langadapter.c import _toolchain
+
+    monkeypatch.setattr(_toolchain, "system", lambda: "linux")
+    root = _project(tmp_path / "project")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    adapter = la.create("c", la.ProjectContext(
+        str(root), environment=la.Environment({"PATH": str(empty), "CC": compiler})))
+    run = adapter.tests.run_suite(SuiteRunRequest(la.Suite(str(root), ("test_calc.c",)),
+                                                  timeout_s=60))
+    assert (run.outcome, run.reason) == (la.Outcome.MISSING_SETUP, reason)
+    probe = adapter.probe_capabilities()
+    assert (probe.outcome, probe.reason) == (la.Outcome.MISSING_SETUP, reason)
+    backed = [o for o in adapter.operation_capabilities() if o.supported and o.execution_backed]
+    assert backed and {o.reason for o in backed} == {reason}
+
+
 def test_off_linux_the_setup_checks_name_the_system(tmp_path, elsewhere):
     """Off Linux the inspection and the tool check read missing setup with the
     system's refusal on the runtime item, whose next step names Linux, and
@@ -68,7 +97,7 @@ def test_off_linux_the_setup_checks_name_the_system(tmp_path, elsewhere):
         [item] = report.items
         assert (item.key, item.readiness, item.reason) == (
             "runtime", Availability.MISSING_SETUP, elsewhere)
-        assert item.action.startswith("run it on Linux")
+        assert item.action.startswith("run it on Linux or macOS")
         assert ("WSL" in item.action) is (sys.platform == "win32")
         run_suite = next(o for o in report.operations if o.name == "tests.run_suite")
         assert (run_suite.readiness, run_suite.reason) == (Availability.MISSING_SETUP, elsewhere)
@@ -129,6 +158,40 @@ def test_the_inspection_without_a_compiler_reads_missing_setup(tmp_path):
     assert (run_suite.readiness, run_suite.reason) == (Availability.MISSING_SETUP, reason)
 
 
+def test_on_macos_the_system_is_no_refusal(tmp_path, monkeypatch):
+    """On macOS the setup check and a run go on to the compiler: without one
+    on PATH each names the missing compiler, not the system."""
+    from langadapter.c import _toolchain
+
+    monkeypatch.setattr(_toolchain, "system", lambda: "macos")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    request = _request(_project(tmp_path / "project"), path=str(empty))
+    report = la.inspect_project("c", request)
+    reason = "no C compiler was found (set c_compiler or CC, or put gcc on PATH)"
+    assert (report.outcome, report.reason) == (la.Outcome.MISSING_SETUP, reason)
+    assert [item.key for item in report.items] == ["runtime"]
+    assert "Linux" not in la.create("c", request.context).execution_setup_issue()
+
+
+@needs_gcc
+def test_on_macos_the_setup_check_lists_no_stdbuf(tmp_path, monkeypatch):
+    """On macOS a utest.h program holds the adapter's line-buffering object,
+    so the setup check and a run need no stdbuf."""
+    from langadapter.c import _toolchain
+
+    gcc = _toolchain.find_compiler()
+    monkeypatch.setattr(_toolchain, "system", lambda: "macos")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "gcc").symlink_to(gcc)
+    (tools / "gcov").symlink_to(_toolchain.gcov_beside(gcc))
+    request = _request(_project(tmp_path / "project"), path=str(tools))
+    report = la.inspect_project("c", request)
+    assert "stdbuf" not in [item.key for item in report.items]
+    assert la.create("c", request.context).execution_setup_issue() == ""
+
+
 @needs_gcc
 def test_the_inspection_names_a_missing_stdbuf(tmp_path):
     """On Linux the inspection names stdbuf when a C suite needs it and no
@@ -174,3 +237,82 @@ def test_check_c_reads_no_consumer_ready_off_linux(tmp_path, elsewhere, monkeypa
     assert "  Testuary 0.2.0: not on this system" in report.lines()
     named = check.report("c", consumer="testuary", environment=installed)
     assert "Ready: not on this system." in named.lines()
+
+
+#: Why a C run on macOS takes no DYLD_ variable, before the variables it names.
+DYLD = ("on macOS the C adapter's test processes take no DYLD_ variable, since macOS "
+        "removes them where a suite run starts its programs through /bin/sh and a "
+        "measurement starts them directly: ")
+
+
+def test_on_macos_a_dyld_variable_refuses_the_run_naming_where_it_came_from(tmp_path,
+                                                                            monkeypatch):
+    """On macOS a DYLD_ variable the test processes would get is missing
+    setup, named with where it came from, and no test process starts."""
+    from langadapter.c import _toolchain
+    from langadapter.c.adapter import CAdapter
+    from langadapter.runs import SuiteRunRequest
+
+    monkeypatch.setattr(_toolchain, "system", lambda: "macos")
+    monkeypatch.setenv("DYLD_INSERT_LIBRARIES", "/opt/x.dylib")
+    root = _project(tmp_path)
+    variables = CAdapter.context_environment({"c_test_environment": "DYLD_LIBRARY_PATH=lib"})
+    adapter = la.create("c", la.ProjectContext(str(root), environment=la.Environment(variables),
+                                               interpreter=la.Interpreter(path=sys.executable)))
+    reason = (DYLD + "DYLD_LIBRARY_PATH from the context's variables, which c_test_environment "
+              "sets, DYLD_INSERT_LIBRARIES from this process's environment")
+    assert adapter.execution_setup_issue() == reason
+    run = adapter.tests.run_suite(SuiteRunRequest(la.Suite(str(root), ("test_calc.c",)),
+                                                  timeout_s=60))
+    assert (run.outcome, run.reason, run.tests) == (la.Outcome.MISSING_SETUP, reason, ())
+
+
+def test_on_linux_a_dyld_variable_is_no_refusal(tmp_path, monkeypatch):
+    """On Linux a DYLD_ variable is an ordinary variable of the tests."""
+    from langadapter.c import _toolchain
+    from langadapter.c.adapter import CAdapter
+
+    monkeypatch.setattr(_toolchain, "system", lambda: "linux")
+    variables = CAdapter.context_environment({"c_test_environment": "DYLD_LIBRARY_PATH=lib"})
+    adapter = la.create("c", la.ProjectContext(str(_project(tmp_path)),
+                                               environment=la.Environment(variables)))
+    assert "DYLD" not in adapter.execution_setup_issue()
+
+
+def test_on_macos_an_address_space_limit_refuses_the_run(tmp_path, monkeypatch):
+    """On macOS c_address_space_limit is missing setup, since what RLIMIT_AS
+    counts there is not established, and no test process starts."""
+    from langadapter.c import _toolchain
+    from langadapter.c.adapter import CAdapter
+    from langadapter.runs import SuiteRunRequest
+
+    monkeypatch.setattr(_toolchain, "system", lambda: "macos")
+    root = _project(tmp_path)
+    variables = CAdapter.context_environment({"c_address_space_limit": "1G"})
+    adapter = la.create("c", la.ProjectContext(str(root), environment=la.Environment(variables),
+                                               interpreter=la.Interpreter(path=sys.executable)))
+    reason = "c_address_space_limit applies on Linux only in this version"
+    assert adapter.execution_setup_issue() == reason
+    run = adapter.tests.run_suite(SuiteRunRequest(la.Suite(str(root), ("test_calc.c",)),
+                                                  timeout_s=60))
+    assert (run.outcome, run.reason, run.tests) == (la.Outcome.MISSING_SETUP, reason, ())
+
+
+@needs_gcc
+def test_on_macos_the_setup_check_refuses_the_address_space_limit(tmp_path, monkeypatch):
+    """On macOS the setup check's prlimit item reads missing setup with the
+    refusal, and its next step leaves the setting empty."""
+    from langadapter.c import _toolchain
+
+    gcc = _toolchain.find_compiler()
+    monkeypatch.setattr(_toolchain, "system", lambda: "macos")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "gcc").symlink_to(gcc)
+    (tools / "gcov").symlink_to(_toolchain.gcov_beside(gcc))
+    request = _request(_project(tmp_path / "project"), path=str(tools),
+                       c_address_space_limit="1G")
+    items = {item.key: item for item in la.inspect_project("c", request).items}
+    assert (items["prlimit"].readiness, items["prlimit"].reason, items["prlimit"].action) == (
+        Availability.MISSING_SETUP, "c_address_space_limit applies on Linux only in this version",
+        "leave c_address_space_limit empty on macOS")

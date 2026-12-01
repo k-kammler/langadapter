@@ -25,7 +25,7 @@ def _request(suite, **changes):
 def _identity(**changes):
     values = dict(suite=(), project_inputs=(), toolchain=ToolchainIdentity("java", "21"),
                   execution=ExecutionIdentity("local"), build_tool=None, build_version=None,
-                  engine_version=None, jvm_args=(), runner_options=(), mode="warmed_jvm",
+                  engine_version=None, runtime_args=(), runner_options=(), mode="warmed_jvm",
                   timing_boundary="junit_launcher_execute", state_policy="native_lifecycle",
                   forks=1, warmup_runs=1, runs=1, iteration_timeout_s=2,
                   total_timeout_s=30, startup_timeout_s=60, requested_cpus=None, serialize=True)
@@ -201,13 +201,13 @@ def test_iteration_duplicate_identifiers_are_not_substituted_by_counts():
 def test_identity_copies_nested_input_collections_and_keeps_unknown_versions():
     files = [FileIdentity("CalcTest.java", "input")]
     args, options, cpus = ["-Xmx128m"], [["engine", "native"]], [2]
-    identity = _identity(suite=files, jvm_args=args, runner_options=options, requested_cpus=cpus)
+    identity = _identity(suite=files, runtime_args=args, runner_options=options, requested_cpus=cpus)
     files.clear()
     args.clear()
     options[0][1] = "changed"
     cpus.clear()
     assert identity.suite == (FileIdentity("CalcTest.java", "input"),)
-    assert identity.jvm_args == ("-Xmx128m",) and identity.runner_options == (("engine", "native"),)
+    assert identity.runtime_args == ("-Xmx128m",) and identity.runner_options == (("engine", "native"),)
     assert identity.requested_cpus == (2,) and identity.schema_version == 1
     assert identity.build_tool is identity.build_version is identity.engine_version is None
     assert "environment" not in asdict(identity) and "pid" not in asdict(identity)
@@ -229,10 +229,15 @@ def test_identity_refuses_inconsistent_mode_or_parameters(changes):
 
 
 @pytest.mark.parametrize("changes", [{"clock": "wall"}, {"unit": "ms"},
-                                    {"comparison": "improved"}, {"requested_runs": 2}])
+                                    {"requested_runs": 2}])
 def test_result_cannot_relabel_native_units_or_input_budgets(changes):
     with pytest.raises(InvalidRequest):
         replace(_result(), **changes)
+
+
+def test_a_result_names_no_comparison():
+    """No adapter compares warmed timings, so a result holds no field for it."""
+    assert "comparison" not in asdict(_result())
 
 
 @pytest.mark.parametrize("validity,outcome", [("no_samples", Outcome.UNSUPPORTED),
@@ -249,7 +254,6 @@ def test_unverified_observations_have_no_headline_or_fork_summary(validity, outc
                       measurements_completed=1))
     assert result.iterations[-1].elapsed_ns == 11 and result.forks[0].samples_ns == (11,)
     assert result.mean_of_fork_means_ms is None and result.forks[0].mean_ms is None
-    assert result.comparison == "not_assessed"
     with pytest.raises(InvalidRequest, match="summary"):
         replace(result, mean_of_fork_means_ms=0)
     with pytest.raises(InvalidRequest, match="summary"):
@@ -387,5 +391,5 @@ def test_a_refused_warmed_benchmark_has_the_pre_setup_identity(suite):
     result = adapter.tests.benchmark_warmed(_request(suite, cpus=(1,)))
     assert result.outcome is Outcome.UNSUPPORTED
     assert result.identity.toolchain == ToolchainIdentity.of(unknown("python"))
-    assert result.identity.jvm_args == ("-X", "dev")
+    assert result.identity.runtime_args == ("-X", "dev")
     assert result.identity.requested_cpus == (1,) and result.requested_cpus == (1,)

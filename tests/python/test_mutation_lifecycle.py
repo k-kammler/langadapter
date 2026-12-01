@@ -78,7 +78,6 @@ def test_failed_open_quiesces_partial_handle_before_returning_failed_session(set
         run = session.run(request)
         assert run.score() is None
         assert "entry failed" in run.reason
-        assert run.resolution.requested == "measure"
     assert handle.run_calls == 0
 
 
@@ -154,7 +153,6 @@ def test_closed_native_session_does_not_resolve_target_or_validate(setup, monkey
     monkeypatch.setattr(MutationRequest, "validate", lambda self: pytest.fail("closed validation"))
     run = session.run(request)
     assert run.outcome is Outcome.INFRASTRUCTURE_FAILURE
-    assert run.resolution.method == "measured"
     assert run.settings["workers"].value == 2
     assert run.settings["per_mutant_timeout"].value == 10
     assert handle.run_calls == 0
@@ -171,7 +169,7 @@ def test_invalid_native_request_leaves_session_reusable(setup, monkeypatch):
     assert session.is_open
     assert handle.run_calls == handle.close_calls == 0
     monkeypatch.setattr(session, "measure", lambda request: MutationRun("target.py", (), {}, "full", ()))
-    assert session.run(request).resolution.requested == "measure"
+    session.run(request)
     session.close()
 
 
@@ -196,7 +194,7 @@ def test_an_operator_cosmic_ray_does_not_register_refuses_the_run(setup, monkeyp
     session.close()
 
 
-def test_native_run_snapshots_and_derive_fallback(setup, monkeypatch):
+def test_a_native_run_returns_a_snapshot_of_its_result(setup, monkeypatch):
     adapter, handles, request = setup
     handle = NativeHandle()
     handles.append(handle)
@@ -210,8 +208,6 @@ def test_native_run_snapshots_and_derive_fallback(setup, monkeypatch):
     session.close()
     assert first.summary == {"total": 0}
     assert second.summary == {"total": 1}
-    assert second.resolution.requested == "measure"
-    assert second.resolution.method == "measured"
 
 
 def test_failed_nested_entry_is_closed_and_outer_session_is_quiesced(setup, monkeypatch):
@@ -221,7 +217,6 @@ def test_failed_nested_entry_is_closed_and_outer_session_is_quiesced(setup, monk
     handles.extend([outer, nested])
     session = native.MutationSession(adapter, workers=2, distributor="http")
     monkeypatch.setattr(session, "_target", lambda target: SimpleNamespace(name=target))
-    monkeypatch.setattr(session, "_carries_instrument", lambda request: False)
     with pytest.raises(RuntimeError, match="nested failed"):
         session.run(dataclasses.replace(request, workers=1))
     assert nested.close_calls == outer.close_calls == 1
@@ -237,7 +232,6 @@ def test_failed_nested_cleanup_keeps_both_handles_until_retry(setup, monkeypatch
     handles.extend([outer, nested])
     session = native.MutationSession(adapter, workers=2, distributor="http")
     monkeypatch.setattr(session, "_target", lambda target: SimpleNamespace(name=target))
-    monkeypatch.setattr(session, "_carries_instrument", lambda request: False)
     # The interrupt stays the error and carries the failed cleanup's handle.
     with pytest.raises(KeyboardInterrupt) as failed:
         session.run(dataclasses.replace(request, workers=1))
@@ -264,7 +258,6 @@ def test_fewer_workers_of_a_larger_http_fleet_open_their_own_session(setup, monk
     monkeypatch.setattr(session._engine, "session",
                         lambda **kwargs: asked.append(kwargs) or nested)
     monkeypatch.setattr(session, "_target", lambda target: SimpleNamespace(name=target))
-    monkeypatch.setattr(session, "_carries_instrument", lambda request: False)
     with pytest.raises(RuntimeError, match="nested opened"):
         session.run(dataclasses.replace(request, workers=2))
     assert [kwargs["workers"] for kwargs in asked] == [2]

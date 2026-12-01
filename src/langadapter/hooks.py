@@ -177,6 +177,11 @@ _FAMILIES: Tuple[Family, ...] = (
            "where a suite's run spends its time, by function and file",
            "performance work, ranking code by measured cost and choosing the tests that "
            "exercise a function", _anchor("profiling")),
+    Family("excluded items", "List excluded items", 23,
+           "the lines, branches and mutants of a target that no execution reaches, or that "
+           "compile to the original, each with the rule that excludes it",
+           "coverage and mutation values over the items a suite can reach",
+           _anchor("excluded-items")),
 )
 
 
@@ -464,9 +469,9 @@ _HOOKS: Tuple[Hook, ...] = (
          "A mutant killed by one test names that test.", _anchor("kill-attribution"),
          step="04_mutation.py", methods=("mutation_evidence_granularity",)),
     Hook("kill_tokens", "hook", "kill attribution", "Attribute stored kills",
-         "Turn a stored kill matrix's named killers into each test's kill tokens, and a "
-         "pool's kills into the tokens of its suites' tests.",
-         "reductions and pools that keep every kill",
+         "Turn a stored kill matrix's named killers into each test's kill tokens, and the "
+         "kills of several suites into the tokens of each suite's tests.",
+         "reductions that keep every kill",
          "the killing tests each row records (Mutant.killing_tests)",
          "A killer that names one test gives that test its mutant's token.",
          _anchor("kill-attribution"), methods=("kill_tokens", "pool_kills"),
@@ -526,10 +531,10 @@ _HOOKS: Tuple[Hook, ...] = (
          "Two example test files fold into one whose tests all run.", _anchor("merge-test-files"),
          operations=("sources.merge_sources", "sources.resolve_collisions",
                      "sources.merge_collisions", "sources.normalize_bindings",
-                     "sources.normalize_shadowed", "sources.stage_pool"),
+                     "sources.normalize_shadowed"),
          methods=("merge_sources", "resolve_collisions", "collision_resolution",
                   "collision_dependents", "merge_collisions", "normalize_bindings",
-                  "normalize_shadowed", "stage_pool")),
+                  "normalize_shadowed")),
     Hook("per_test_evidence", "hook", "per-test evidence", "Collect per-test evidence",
          "Return each test's own coverage.", "the reductions that keep what a suite covered",
          "no per-test evidence", "Each example test reports the lines it covers.",
@@ -659,6 +664,14 @@ _HOOKS: Tuple[Hook, ...] = (
          "finding the functions a suite spends its time in", "no suite profile",
          "A profile of the example's suite names a function of its source.",
          _anchor("profiling"), operations=("tests.profile_suite",), methods=("profile_suite",)),
+    Hook("excluded_items", "hook", "excluded items", "List excluded items",
+         "List a target's lines, branches and mutants that no execution reaches or that compile "
+         "to the original, each with the rule that excludes it and its certainty, without "
+         "running a test.",
+         "values over the items a suite can reach", "no listing of excluded items",
+         "A statement after a return in the example's source is listed as excluded.",
+         _anchor("excluded-items"), operations=("tests.excluded_items",),
+         methods=("excluded_items",)),
 )
 
 
@@ -733,6 +746,7 @@ _CALLS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "merge_sources": (("first", "second"), ("separator",)),
     "prepare_suite": (("suite_root",), ("isolation_config",)),
     "profile_suite": (("request",), ()),
+    "excluded_items": (("request",), ()),
     "order_dependent_mock_warnings": (("source",), ()),
     "structural_parser_identity": ((), ()),
     "optimization_metrics": (("source",), ()),

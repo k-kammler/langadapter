@@ -13,7 +13,7 @@ killed. Cosmic Ray's INCOMPETENT, where running the tests or applying the
 mutation raised, measured nothing: it is untested, where cr-rate counts it
 as killed.
 
-Five methods change or explain what a run records in a mutant's kill-matrix
+Four methods change or explain what a run records in a mutant's kill-matrix
 row (``evidence_of``). None equals a fresh measurement beyond what it states:
 
 Verification (row key ``verification``)
@@ -39,12 +39,6 @@ Crash observation (row key ``active_at_end``)
     A kill without a named killer whose run ended during a test records the
     test the journal shows running: an observation, not a proven killer.
     The kill's status and killers stay as recorded.
-Derivation (row and matrix key ``derived``)
-    A subset's result is derived from a measured run without running again.
-    ``DERIVATION_ASSUMPTION`` states when it equals a fresh measurement. A
-    kill whose run did not record every killing test (a timeout the journal
-    attributed, or a row with ``killers_incomplete``) is derived as a
-    timeout is, by its line.
 
 ``MutationSession.per_suite`` measures every mutant of one target once per
 suite. A suite's verdict is the one its standalone run gives
@@ -65,7 +59,7 @@ word.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import (
     Any,
     Optional,
@@ -81,6 +75,7 @@ from typing import (
 )
 import enum
 import math
+from pathlib import Path
 from langadapter.errors import InvalidRequest, LangAdapterError, MeasurementCancelled
 from langadapter.outcomes import (
     Outcome,
@@ -143,20 +138,6 @@ fired is recorded."""
 CUMULATIVE = "cumulative"
 """The journal's reading of a timeout: every started test finished, so
 the run is unattributed."""
-
-DERIVATION_ASSUMPTION = (
-    "Derived without running the kept tests: a mutant stays killed when a "
-    "kept test is one of its recorded killing tests, when it is invalid, "
-    "when it was killed without a named test, or, for a timeout or a kill "
-    "whose run did not record every killing test, when the kept tests cover "
-    "its line or its line is unknown. Otherwise it counts "
-    "as survived. This "
-    "equals a fresh measurement of the kept tests only when each kept "
-    "test's verdict does not depend on the removed tests and every killing "
-    "test was recorded (attribution 'all'). Kills that depend on a removed "
-    "test's side effects, kills by a timeout and kills without a named test "
-    "can differ from a fresh measurement of the kept tests.")
-"""What a derived result assumes. A derived kill matrix states it."""
 
 
 @dataclass(frozen=True)
@@ -281,43 +262,7 @@ class CrashObservation:
     active_test: str
 
 
-@dataclass(frozen=True)
-class DerivedVerdict:
-    """A mutant in a derived result: its measured status and deciding rule.
-    ``measured_status`` is the mutant's status in the measured run."""
-
-    kind: ClassVar[str] = "derived"
-
-    measured_status: str
-    rule: str
-
-    def to_dict(self) -> Dict[str, Any]:
-        """The verdict as plain data: ``measured_status`` and ``rule``."""
-        return {"measured_status": self.measured_status, "rule": self.rule}
-
-
-@dataclass(frozen=True)
-class Derivation:
-    """How a result was derived: the kept tests, the target lines they
-    cover, the measured run's attribution and the assumption. ``kept_tests``
-    names the kept tests, sorted."""
-
-    kept_tests: Tuple[str, ...]
-    covered_lines: Tuple[int, ...]
-    attribution: Optional[str]
-    assumption: str = DERIVATION_ASSUMPTION
-
-    def to_dict(self) -> Dict[str, Any]:
-        """The derivation as plain data, its ``kind`` ``test_subset``."""
-        return {"kind": "test_subset",
-                "kept_tests": list(self.kept_tests),
-                "covered_lines": list(self.covered_lines),
-                "attribution": self.attribution,
-                "assumption": self.assumption}
-
-
-Evidence = Union[Verification, FileAttribution, TimeoutEvidence,
-                 CrashObservation, DerivedVerdict]
+Evidence = Union[Verification, FileAttribution, TimeoutEvidence, CrashObservation]
 """One part of a kill-matrix row's evidence, as ``evidence_of`` reads
 it."""
 
@@ -345,10 +290,6 @@ def evidence_of(row: Mapping[str, Any]) -> Tuple[Evidence, ...]:
             status_before=row.get("pre_attribution_status") or row["status"]))
     if row.get("active_at_end"):
         items.append(CrashObservation(row["active_at_end"]))
-    if row.get("derived"):
-        items.append(DerivedVerdict(
-            measured_status=row["derived"]["measured_status"],
-            rule=row["derived"]["rule"]))
     return tuple(items)
 
 
@@ -644,76 +585,6 @@ def _common_settings(request: MutationRequest, operators: Iterable[str],
     }
 
 
-
-
-def _record(value: Any, keys: Tuple[str, ...], field: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping) or set(value) != set(keys):
-        raise InvalidRequest(field, f"must contain exactly {', '.join(keys)}")
-    return value
-
-
-def _text(value: Any, field: str) -> str:
-    if not isinstance(value, str):
-        raise InvalidRequest(field, "must be text")
-    return value
-
-
-def _sequence(value: Any, field: str) -> Tuple[Any, ...]:
-    if not isinstance(value, (tuple, list)):
-        raise InvalidRequest(field, "must be a list or tuple")
-    return tuple(value)
-
-
-@dataclass(frozen=True)
-class MutationResolution:
-    """The requested operation and the mechanism used: a run measures. It
-    never changes verdicts, completeness or score. Its record holds
-    ``prior_identity`` as null and ``conditions`` as an empty list, the
-    record's fixed form."""
-
-    requested: str
-    method: str
-    reason: str = ""
-
-    def __post_init__(self) -> None:
-        if self.requested != "measure":
-            raise InvalidRequest("resolution.requested", "must be measure")
-        if self.method != "measured":
-            raise InvalidRequest("resolution.method", "must be measured")
-        _text(self.reason, "resolution.reason")
-
-    def to_dict(self) -> Dict[str, Any]:
-        """The resolution's record, with ``prior_identity`` null and
-        ``conditions`` empty."""
-        return {"requested": self.requested, "method": self.method, "prior_identity": None,
-                "conditions": [], "reason": self.reason}
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> "MutationResolution":
-        """The resolution a record holds. A record with other keys, a
-        ``prior_identity`` or conditions raises ``InvalidRequest``."""
-        data = _record(value, ("requested", "method", "prior_identity", "conditions", "reason"),
-                       "resolution")
-        if data["prior_identity"] is not None:
-            raise InvalidRequest("resolution.prior_identity", "must be null")
-        if _sequence(data["conditions"], "resolution.conditions"):
-            raise InvalidRequest("resolution.conditions", "must be empty")
-        return cls(requested=data["requested"], method=data["method"], reason=data["reason"])
-
-
-def resolution_of(matrix: Optional[Mapping[str, Any]]) -> Optional[MutationResolution]:
-    """The matrix's resolution, or None (unknown provenance). Refuses an
-    invalid record and a resolution on a matrix derived for a test subset."""
-    if matrix is None or "resolution" not in matrix:
-        return None
-    derived = matrix.get("derived")
-    if isinstance(derived, Mapping) and (
-            "assumption" in derived or derived.get("kind") == "test_subset"):
-        raise InvalidRequest("resolution", "a result derived for an assumed subset of "
-                                 "the tests has no known resolution")
-    return MutationResolution.from_dict(matrix["resolution"])
-
-
 KILLED_STATUS = "killed"
 """The status of a mutant a test failed under, named or not, or whose
 timeout the per-test journal traced to a failing test."""
@@ -738,7 +609,6 @@ class ``MutationClass.DETECTED``."""
 
 def _mutants(matrix: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """A stored matrix's rows, read through ``upgrade_kill_matrix``."""
-    resolution_of(matrix)
     if matrix and matrix.get("schema_version") != KILL_MATRIX_SCHEMA_VERSION:
         matrix = upgrade_kill_matrix(matrix)
     return list((matrix or {}).get("mutants") or [])
@@ -754,7 +624,8 @@ def _operator_filtered(
 
 
 def has_operators(matrix: Optional[Dict[str, Any]]) -> bool:
-    """Whether any mutant carries an ``operator``, so selective scores derive."""
+    """Whether any mutant carries an ``operator``, so an operator subset has
+    a score."""
     return any("operator" in m for m in _mutants(matrix))
 
 
@@ -806,7 +677,6 @@ def matrix_score_percent(
     operator set, or None when the matrix is stamped incomplete: the ratio
     of its resolved part would read high, since timeouts count as detected.
     ``matrix_lower_bound_percent`` gives such a matrix's lower bound."""
-    resolution_of(matrix)
     if isinstance(matrix, dict) and matrix.get(INCOMPLETE_KEY):
         return None
     k = killed_ids(matrix, operators=operators)
@@ -819,7 +689,6 @@ def matrix_lower_bound_percent(
 ) -> Optional[float]:
     """The lowest score a kill matrix admits (untested not killed), also when
     incomplete, else ``matrix_score_percent``. None without a valid mutant."""
-    resolution_of(matrix)
     k = killed_ids(matrix, operators=operators)
     v = valid_ids(matrix, operators=operators)
     return score_percent(k, v)
@@ -853,90 +722,6 @@ def unresolved_kill_count(matrix: Optional[Dict[str, Any]]) -> int:
     return sum(1 for m in _mutants(matrix) if m.get("unresolved"))
 
 
-RULE_NOT_KILLED = "not_killed"
-"""A subset rule (``derivation_rule``): the measured run did not kill
-the mutant."""
-RULE_NON_VIABLE = "non_viable"
-"""A subset rule: the mutant stays killed since it is not viable, a
-property of the source."""
-RULE_WITHOUT_NAMED_TEST = "without_named_test"
-"""A subset rule: the mutant stays killed since it was killed without a
-named test, which every test triggers."""
-RULE_KEPT_KILLER = "kept_killer"
-"""A subset rule: the mutant stays killed since a kept test is one of
-its recorded killers."""
-RULE_COVERED_LINE = "covered_line"
-"""A subset rule: the mutant stays killed since it is a timeout, or a
-kill whose run did not record every killing test, on a line the subset
-covers."""
-RULE_TIMEOUT_WITHOUT_LINE = "timeout_without_line"
-"""A subset rule: the mutant stays killed since it is such a kill and
-its line is unknown."""
-RULE_NO_KEPT_KILLER = "no_kept_killer"
-"""A subset rule: the mutant survives, with no kept killer and, for such
-a kill, no covered line."""
-_KILLING_RULES = frozenset({RULE_NON_VIABLE, RULE_WITHOUT_NAMED_TEST, RULE_KEPT_KILLER,
-                            RULE_COVERED_LINE, RULE_TIMEOUT_WITHOUT_LINE})
-
-
-def derivation_rule(
-    m: Dict[str, Any],
-    kept_killed_ids: Set[str],
-    covers_line: Callable[[Optional[int]], bool],
-) -> str:
-    """The rule (``RULE_*``) that decides mutant ``m``'s status under a
-    test subset: ``kept_killed_ids`` are the mutants its tests kill with a
-    named failing test (the ``K:<mutant_id>`` items of their per-test
-    evidence), and ``covers_line(line)`` whether it reaches a line. A
-    killed mutant stays killed when it is not viable, killed without a named
-    test, killed by a kept test, or, on a covered or unknown line, a timeout
-    or a kill whose run did not record every killing test: a timeout the
-    journal attributed to the tests that failed before the clock fired
-    (``pre_attribution_status``), or a kill a run of every test did not
-    record (``killers_incomplete``). Reads only opaque mutant ids, line
-    numbers and these two row keys."""
-    status = m.get("status")
-    if status not in DETECTED_STATUSES:
-        return RULE_NOT_KILLED
-    if status == NON_VIABLE_STATUS:
-        return RULE_NON_VIABLE
-    killers = m.get("killers") or ([m["killer"]] if m.get("killer") else [])
-    if status == KILLED_STATUS and not killers:
-        return RULE_WITHOUT_NAMED_TEST
-    if m.get("id") in kept_killed_ids:
-        return RULE_KEPT_KILLER
-    if (status == TIMEOUT_STATUS or m.get("pre_attribution_status")
-            or m.get("killers_incomplete")):
-        line = m.get("line")
-        if line is None:
-            return RULE_TIMEOUT_WITHOUT_LINE
-        return RULE_COVERED_LINE if covers_line(line) else RULE_NO_KEPT_KILLER
-    return RULE_NO_KEPT_KILLER
-
-
-def killed_under(
-    m: Dict[str, Any],
-    kept_killed_ids: Set[str],
-    covers_line: Callable[[Optional[int]], bool],
-) -> bool:
-    """Whether mutant ``m`` stays killed under a test subset."""
-    return derivation_rule(m, kept_killed_ids, covers_line) in _KILLING_RULES
-
-
-def _restricted_row(m: Dict[str, Any], rule: str) -> Dict[str, Any]:
-    """A copy of row ``m`` under ``rule``: a kill the subset does not
-    reproduce becomes survived without killers or killing tests. Other
-    fields are kept."""
-    nm = dict(m)
-    if m.get("status") in DETECTED_STATUSES and rule not in _KILLING_RULES:
-        nm["status"] = SURVIVED_STATUS
-        nm["killer"] = None
-        nm["killers"] = []
-        nm.pop("killing_tests", None)
-        nm.pop("unmatched_killers", None)
-    return nm
-
-
 def _summarize(mutants: List[Dict[str, Any]]) -> Dict[str, int]:
     """The summary counts of a mutant list's statuses: ``detected`` counts
     ``DETECTED_STATUSES``, ``timeout`` and ``non_viable`` count two of them."""
@@ -962,42 +747,6 @@ def refresh_summary(matrix: Dict[str, Any]) -> Dict[str, Any]:
         matrix.update(upgrade_kill_matrix(matrix))
     matrix["summary"] = _summarize(_mutants(matrix))
     return matrix
-
-
-def restrict_kill_matrix(
-    matrix: Optional[Dict[str, Any]],
-    *,
-    kept_killed_ids: Set[str],
-    kept_lines: Optional[Set[int]] = None,
-) -> Dict[str, Any]:
-    """The kill matrix derived for a test subset from the mutants it kills
-    (``kept_killed_ids``) and the lines it covers (``kept_lines``), by
-    ``derivation_rule``, as ``MutationRun.derive_for_tests`` does: a kill
-    not reproduced becomes survived without killers, all else is kept, and
-    a smaller subset can only remove kills. Its ``derived`` names the kept
-    kills, lines and assumption, with ``of_derived`` for a derived input,
-    and each row's ``derived`` its measured status and rule. Any resolution
-    is removed."""
-
-    kept = set(kept_killed_ids)
-    lines = set(kept_lines or ())
-    out: List[Dict[str, Any]] = []
-    for m in _mutants(matrix):
-        rule = derivation_rule(m, kept, lines.__contains__)
-        row = _restricted_row(m, rule)
-        # A row derived before keeps the status that was measured.
-        earlier = m.get("derived") if isinstance(m.get("derived"), dict) else {}
-        row["derived"] = {"measured_status": earlier.get("measured_status", m.get("status")),
-                          "rule": rule}
-        out.append(row)
-    result = upgrade_kill_matrix(matrix) if matrix else {}
-    result.pop("resolution", None)
-    result["derived"] = {"kind": "kill_subset", "kept_killed_ids": sorted(kept, key=str),
-                         "covered_lines": sorted(lines),
-                         "of_derived": isinstance((matrix or {}).get("derived"), dict),
-                         "assumption": DERIVATION_ASSUMPTION}
-    result["mutants"] = out
-    return refresh_summary(result)
 
 
 def survivors_from_matrix(
@@ -1046,7 +795,6 @@ reads as this one through ``upgrade_kill_matrix``."""
 _EARLIER_STATUSES = {"ok_killed": KILLED_STATUS, "bad_timeout": TIMEOUT_STATUS,
                      "ok_suspicious": NON_VIABLE_STATUS, "bad_survived": SURVIVED_STATUS}
 _EARLIER_SUMMARY_KEYS = {"killed": "detected", "suspicious": "non_viable"}
-_EARLIER_RULES = {"invalid": RULE_NON_VIABLE}
 _EARLIER_VERDICTS = {"not_measured": UNTESTED_STATUS}
 #: The C engine's native status of a mutant under which the Python extension
 #: did not load, also the row key of the loader's message. No other engine
@@ -1057,39 +805,32 @@ _LOAD_ERROR = "load_error"
 def _upgrade_row(row: Dict[str, Any]) -> bool:
     """Row ``row`` of an earlier version in this version's words, in place.
     True for a C mutant under which the Python extension did not load, which
-    version 2 recorded as killed: it becomes non_viable, with its derived
-    status and rule, as the C engine records it."""
+    version 2 recorded as killed: it becomes non_viable, as the C engine
+    records it."""
     load_error = (_EARLIER_STATUSES.get(row.get("status")) == KILLED_STATUS
                   and row.get("native_status") == _LOAD_ERROR and _LOAD_ERROR in row)
-    derived = row.get("derived") if isinstance(row.get("derived"), dict) else {}
     for record, key, words in (
             (row, "status", _EARLIER_STATUSES),
             (row, "pre_attribution_status", _EARLIER_STATUSES),
-            (derived, "measured_status", _EARLIER_STATUSES),
-            (derived, "rule", _EARLIER_RULES),
             *((verdict, "verdict", _EARLIER_VERDICTS)
               for verdict in (row.get("suite_verdicts") or {}).values())):
         if key in record:
             record[key] = words.get(record[key], record[key])
     if load_error:
         row["status"] = NON_VIABLE_STATUS
-        for key, word in (("measured_status", NON_VIABLE_STATUS), ("rule", RULE_NON_VIABLE)):
-            if key in derived:
-                derived[key] = word
     return load_error
 
 
 def upgrade_kill_matrix(matrix: Mapping[str, Any]) -> Dict[str, Any]:
     """A stored kill matrix of an earlier schema version, or of none, as a
-    new matrix of ``KILL_MATRIX_SCHEMA_VERSION``: each row's ``status``,
-    ``pre_attribution_status`` and derived status and rule, its per-suite
-    verdicts and the summary's keys in this version's words, every other
-    value unchanged but one. A C mutant under which the Python extension did
-    not load (native status ``load_error``), which version 2 recorded as
-    killed, becomes non_viable as the C engine records it, still
-    detected, and the summary's counts follow it. A matrix of this version
-    comes back as an equal copy. Raises ``InvalidRequest`` for a later or
-    unreadable version."""
+    new matrix of ``KILL_MATRIX_SCHEMA_VERSION``: each row's ``status`` and
+    ``pre_attribution_status``, its per-suite verdicts and the summary's
+    keys in this version's words, every other value unchanged but one. A C
+    mutant under which the Python extension did not load (native status
+    ``load_error``), which version 2 recorded as killed, becomes non_viable
+    as the C engine records it, still detected, and the summary's counts
+    follow it. A matrix of this version comes back as an equal copy. Raises
+    ``InvalidRequest`` for a later or unreadable version."""
     version = matrix.get("schema_version")
     if version is not None and (isinstance(version, bool) or not isinstance(version, int)
                                 or version > KILL_MATRIX_SCHEMA_VERSION):
@@ -1196,15 +937,13 @@ class MutationRun:
     its session is gone (``to_kill_matrix`` serializes it). ``outcome`` is
     ``completed``, ``timed_out`` (the wall clock cut it, incomplete), or a
     failure without mutants, counts or score, where ``failure`` is one of
-    ``FAILURES``. ``derivation`` is set on a result derived for a test
-    subset. ``resolution`` is None when not recorded. ``origin_run_s`` is
-    the time of the unmutated run that checked the suite passes and where
-    the tests load the target from: operation time, not mutant time (None
-    without such a run). ``stopping_tests`` are, as for
-    ``PerTestEvidence``, the tests the failure of that run is pinned on: a
-    test that did not pass in it, or whose own coverage counts in it cannot
-    be read or are missing. The run then measured nothing. Empty
-    otherwise."""
+    ``FAILURES``. ``origin_run_s`` is the time of the unmutated run that
+    checked the suite passes and where the tests load the target from:
+    operation time, not mutant time (None without such a run).
+    ``stopping_tests`` are, as for ``PerTestEvidence``, the tests the
+    failure of that run is pinned on: a test that did not pass in it, or
+    whose own coverage counts in it cannot be read or are missing. The run
+    then measured nothing. Empty otherwise."""
 
     target_file: str
     mutants: Tuple[Mutant, ...]
@@ -1216,19 +955,9 @@ class MutationRun:
     reason: str = ""
     identity: Optional[MutationIdentity] = None
     settings: Mapping[str, EffectiveSetting] = field(default_factory=dict)
-    derivation: Optional[Derivation] = None
     failure: Optional[str] = None
-    resolution: Optional[MutationResolution] = None
     origin_run_s: Optional[float] = None
     stopping_tests: Tuple[TestId, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.resolution is not None:
-            if not isinstance(self.resolution, MutationResolution):
-                raise InvalidRequest("resolution", "must be MutationResolution or None")
-            if self.derivation is not None:
-                raise InvalidRequest("resolution", "a result derived for an assumed subset of "
-                                     "the tests has no known resolution")
 
     @classmethod
     def failed(cls, target_file: str, outcome: Outcome, reason: str, *,
@@ -1304,69 +1033,6 @@ class MutationRun:
         return tuple(sorted({killer for m in self.mutants
                              for killer in m.unmatched_killers}))
 
-    def derive_for_tests(self, kept: Iterable[TestId], *,
-                         covered_lines: Iterable[int]) -> "MutationRun":
-        """The result for the ``kept`` tests of this run's suite, derived by
-        ``derivation_rule`` without running them. ``covered_lines`` are the
-        target lines they cover. Each mutant records its measured status and
-        rule, the result its ``Derivation``. Raises ``InvalidRequest`` for a
-        derived result, a kept test outside the suite, and a kill whose
-        killer the run did not place in its suite (attributed to a file, or
-        a run without a suite)."""
-        if self.derivation is not None:
-            raise InvalidRequest(
-                "run", "is derived. Derive from the measured run")
-        kept_tests = frozenset(kept)
-        if self.identity is not None:
-            files = {f.path for f in self.identity.observation.suite}
-            outside = sorted(str(t) for t in kept_tests if t.file not in files)
-            if outside:
-                raise InvalidRequest(
-                    "kept", f"not tests of the run's suite: "
-                    f"{', '.join(outside)}")
-        for mutant in self.mutants:
-            if (mutant.status in DETECTED_STATUSES
-                    and len(mutant.killing_tests) != len(mutant.killers)):
-                raise InvalidRequest(
-                    "run", f"mutant {mutant.engine_id} "
-                    f"({mutant.key.operator} at line {mutant.key.line}) was "
-                    f"killed by {', '.join(mutant.killers)}, which the run "
-                    f"did not place among its suite's tests. A derivation "
-                    f"cannot decide it: measure the kept tests instead")
-        lines = frozenset(covered_lines)
-        kept_ids = {mutant.row.get("id") for mutant in self.mutants
-                    if kept_tests.intersection(mutant.killing_tests)}
-        mutants = []
-        for mutant in self.mutants:
-            rule = derivation_rule(dict(mutant.row), kept_ids,
-                                   lines.__contains__)
-            row = _restricted_row(dict(mutant.row), rule)
-            row["derived"] = DerivedVerdict(mutant.status, rule).to_dict()
-            if row["status"] == mutant.status:
-                # A kill that stays names only the kept tests among its killers.
-                pairs = [(killer, test) for killer, test
-                         in zip(mutant.killers, mutant.killing_tests) if test in kept_tests]
-                if len(pairs) != len(mutant.killers):
-                    row["killers"] = [killer for killer, _ in pairs]
-                    row["killer"] = row["killers"][0] if pairs else None
-                    mutant = dataclasses.replace(
-                        mutant, killers=tuple(row["killers"]),
-                        killing_tests=tuple(test for _, test in pairs))
-                mutants.append(dataclasses.replace(mutant, row=row))
-            else:
-                mutants.append(dataclasses.replace(
-                    mutant, row=row, killers=(), killing_tests=(),
-                    unmatched_killers=(), classification=Classification(
-                        row["status"], MutationClass.UNDETECTED, SURVIVED)))
-        attribution = self.identity.attribution if self.identity else None
-        return dataclasses.replace(
-            self, mutants=tuple(mutants),
-            summary=_summarize([dict(m.row) for m in mutants]),
-            derivation=Derivation(
-                kept_tests=tuple(sorted(str(t) for t in kept_tests)),
-                covered_lines=tuple(sorted(lines)),
-                attribution=attribution), resolution=None, origin_run_s=None)
-
     def to_kill_matrix(
         self, fields: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -1375,8 +1041,7 @@ class MutationRun:
         any ``unmatched_killers``, counts, catalogue provenance, with a known
         identity the suite's files and hashes, the execution and the
         attribution (``first`` or ``all``, as the run recorded killing
-        tests), any derivation and resolution, and the incomplete stamp.
-        ``fields`` are added but cannot replace the resolution."""
+        tests), and the incomplete stamp. ``fields`` are added."""
         rows = [copy.deepcopy(dict(m.row)) for m in self.mutants]
         for row, mutant in zip(rows, self.mutants):
             # The mutant across runs: the engine's id holds within one run.
@@ -1411,15 +1076,7 @@ class MutationRun:
             payload["attribution"] = self.identity.attribution
         if self.stopping_tests:
             payload["stopping_tests"] = [test.text for test in self.stopping_tests]
-        if self.derivation is not None:
-            payload["derived"] = self.derivation.to_dict()
-        if self.resolution is not None:
-            payload["resolution"] = self.resolution.to_dict()
-        if fields is not None and "resolution" in fields and (
-                self.resolution is None or fields["resolution"] != payload["resolution"]):
-            raise InvalidRequest("fields.resolution", "cannot replace the run's resolution")
         payload.update(fields or {})
-        resolution_of(payload)
         if self.incomplete is not None:
             payload[INCOMPLETE_KEY] = dict(self.incomplete)
         return payload
@@ -1428,9 +1085,10 @@ class MutationRun:
 def mutant_key(file: Optional[str], operator: Optional[str],
                occurrence: Optional[int], line: Optional[int],
                column: Optional[int], diff: Optional[str]) -> MutantKey:
-    """The key of a mutant from its engine record."""
+    """The key of a mutant from its engine record. Its file has forward
+    slashes on every system, as the mutant's id has."""
     return MutantKey(
-        file=file, operator=operator,
+        file=Path(str(file)).as_posix() if file is not None else None, operator=operator,
         occurrence=int(occurrence) if occurrence is not None else None,
         line=int(line) if line is not None else None,
         column=int(column) if column is not None else None,
@@ -1787,6 +1445,16 @@ class MutationCleanupError(LangAdapterError):
         super().__init__(f"mutation session cleanup failed: {reason}")
 
 
+def _confine(session: "MutationSession", target: str) -> None:
+    """Refuse ``target`` when it does not lie in the project the session was
+    opened for, before its engine sees it: a relative target's ".." or a
+    Windows root without a drive would lead out of it."""
+    root = getattr(session, "_langadapter_project_root", None)
+    if root is not None and not (Path(root) / target).resolve().is_relative_to(
+            Path(root).resolve()):
+        raise InvalidRequest("target", f"{target} lies outside the project")
+
+
 def _interrupted(error: BaseException) -> bool:
     """An interrupt or exit, which no cleanup error may replace."""
     return not isinstance(error, Exception)
@@ -1903,6 +1571,7 @@ class MutationSession(ABC):
     def _observe_owned(self, request):
         if not isinstance(request, MutationRequest):
             raise InvalidRequest("request", "must be MutationRequest")
+        _confine(self, request.target)
         if not self._operation.acquire(blocking=False):
             raise InvalidRequest("session", "another operation is active")
         try:
@@ -1967,6 +1636,7 @@ class MutationSession(ABC):
         if not isinstance(request, PerSuiteRequest):
             raise InvalidRequest("request", "must be PerSuiteRequest")
         request.validate()
+        _confine(self, request.target)
         scope = getattr(self, "_langadapter_execution_scope", None)
         with scope.operation() if scope is not None else contextlib.nullcontext():
             if not self._operation.acquire(blocking=False):
@@ -1986,9 +1656,7 @@ class MutationSession(ABC):
             faster = self._fast_runs(request) if fast else None
             if faster is not None:
                 runs, implementation = faster
-                return _assemble(request, {
-                    name: self._resolved(runs[name]) for name in request.names},
-                    implementation)
+                return _assemble(request, runs, implementation)
         runs = {name: self._observe_locked(request.standalone(name)) for name in request.names}
         return _assemble(request, runs, DEFAULT_IMPLEMENTATION)
 
@@ -2005,8 +1673,8 @@ class MutationSession(ABC):
             checked = {}
             for name in request.names:
                 run = runs[name]
-                if not isinstance(run, MutationRun) or run.derivation is not None:
-                    raise TypeError("a per-suite implementation must return a measured "
+                if not isinstance(run, MutationRun):
+                    raise TypeError("a per-suite implementation must return a "
                                     "MutationRun for every suite")
                 checked[name] = copy.deepcopy(run)
             return checked, implementation
@@ -2041,20 +1709,13 @@ class MutationSession(ABC):
                 result = self.measure(request)
                 if not isinstance(result, MutationRun):
                     raise TypeError("a native mutation run must return MutationRun")
-                if result.derivation is not None:
-                    raise TypeError("a native mutation run cannot return an assumed subset")
                 result = copy.deepcopy(result)
             except BaseException as original:
                 if isinstance(original, InvalidRequest) and not started:
                     raise
                 self._close_after(original)
                 raise
-        return self._resolved(result)
-
-    @staticmethod
-    def _resolved(result: MutationRun) -> MutationRun:
-        return replace(result, resolution=MutationResolution(
-            requested="measure", method="measured", reason="native measurement requested"))
+        return result
 
     def close(self) -> None:
         """Close only when no operation is active, and retain handles on failure."""
@@ -2113,7 +1774,7 @@ class MutationSession(ABC):
         """The engine's measurement of ``request``: the hook that ``run`` and
         ``per_suite`` call once they validated the request, took the session's
         lock and found it open. A caller uses ``run``, since ``measure`` alone
-        does none of that and records no resolution. A returned result means
+        does none of that. A returned result means
         this operation is quiescent."""
 
     @abstractmethod

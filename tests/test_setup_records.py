@@ -217,7 +217,7 @@ def test_safe_export_consumes_full_labeled_authorization_preserving_raw_observat
     assert value.reason == authorization and value.items[0].reason == authorization
 
 
-@pytest.mark.parametrize("field", ["execution_kinds", "evidence_granularity", "resolution_methods"])
+@pytest.mark.parametrize("field", ["execution_kinds", "evidence_granularity"])
 def test_every_operation_metadata_string_passes_the_existing_known_secret_redactor(context, field):
     raw = ("private-bare-value", "ordinary", "Authorization: Basic other-private-credential")
     operation = lb.OperationCapability("tests.run_suite", True, **{field: raw})
@@ -230,7 +230,7 @@ def test_every_operation_metadata_string_passes_the_existing_known_secret_redact
 
 def test_ordinary_safe_export_status_version_path_and_metadata_values_stay_exact(context):
     operation = lb.OperationCapability("tests.run_suite", True, readiness=lb.Availability.AVAILABLE,
-        execution_backed=True, execution_kinds=("local",), evidence_granularity=("per_test",), resolution_methods=("measured",))
+        execution_backed=True, execution_kinds=("local",), evidence_granularity=("per_test",))
     value = report(context, items=[item(outcome=lb.Outcome.COMPLETED, selected="/tools/python", version="3.10.19")],
         operations=[operation], diagnostic_paths=("/diagnostic/report.json",))
     output = value.safe_export()
@@ -238,7 +238,7 @@ def test_ordinary_safe_export_status_version_path_and_metadata_values_stay_exact
     assert output["diagnostic_paths"] == ["/diagnostic/report.json"]
     assert output["operations"][0] == {"name": "tests.run_suite", "supported": True, "reason": "",
         "readiness": "available", "execution_backed": True, "execution_kinds": ["local"],
-        "evidence_granularity": ["per_test"], "resolution_methods": ["measured"], "action": None,
+        "evidence_granularity": ["per_test"], "action": None,
         "tried_by": None}
     waiting = report(context, items=[item(outcome=lb.Outcome.COMPLETED, tried_by="run")],
                      operations=[lb.OperationCapability("tests.run_suite", True, tried_by="verification")])

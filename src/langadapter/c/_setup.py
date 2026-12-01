@@ -1,12 +1,13 @@
 """The C adapter's setup check: what its operations need on this system.
 
 For C tests that is the compiler with the gcov of the same release, the
-modules of LangAdapter's extra for C, stdbuf for utest.h tests, prlimit when
+modules of LangAdapter's extra for C, stdbuf for utest.h tests off macOS,
+prlimit when
 ``c_address_space_limit`` is set, and Mull with its clang for mutation. The
 inspection starts the compiler and gcov to read their versions, finds the
 other tools and runs nothing in the project. The tool check also starts each
-tool it found once. Off Linux both read missing setup with the system's
-refusal. Python tests of an extension have no C setup check yet."""
+tool it found once. Off Linux and macOS both read missing setup with the
+system's refusal. Python tests of an extension have no C setup check yet."""
 from __future__ import annotations
 
 import importlib.util
@@ -38,16 +39,17 @@ _STARTS = "starts, not yet run on the project"
 def assess(adapter, request, scope: str) -> ProjectSetupReport:
     """The setup report of ``request`` for ``scope``, ``inspection`` or
     ``verification``."""
-    from langadapter.c.adapter import _linux_only
+    from langadapter.c.adapter import _other_system
 
     required = any(operation.supported and operation.execution_backed
                    and operation.name in request.required_operations
                    for operation in adapter.operation_capabilities())
-    if not sys.platform.startswith("linux"):
-        action = "run it on Linux" + (", on Windows in WSL with Ubuntu 24.04"
-                                      if sys.platform == "win32" else "")
-        return _report(adapter, request, scope, [_missing("runtime", required, _linux_only(),
-                                                          action)], _linux_only())
+    if _toolchain.system() not in _toolchain.SYSTEMS:
+        action = "run it on Linux or macOS" + (", on Windows in WSL with Ubuntu 24.04"
+                                               if sys.platform == "win32" else "")
+        refusal = _other_system()
+        return _report(adapter, request, scope,
+                       [_missing("runtime", required, refusal, action)], refusal)
     if adapter._test_kind == "python":
         return adapter._unsupported_setup(request, scope)
     run = _runner(adapter, request)
@@ -72,7 +74,7 @@ def _items(adapter, request, scope: str, required: bool, found: "_toolchain.Tool
     """The items of a usable compiler ``found``: the compiler, the extra's
     modules, stdbuf for utest.h tests, prlimit for an address space limit
     and Mull, required when the request names a mutation operation."""
-    from langadapter.c.adapter import _EXTRA_MODULES
+    from langadapter.c.adapter import _EXTRA_MODULES, _LIMIT_ON_LINUX
 
     items = [ProjectSetupItem("runtime", required, Availability.AVAILABLE, Outcome.COMPLETED,
                               selected=found.compiler, version=found.version,
@@ -83,10 +85,13 @@ def _items(adapter, request, scope: str, required: bool, found: "_toolchain.Tool
               _missing(name, required, f"{name} is not installed", _EXTRA)
               for module, name in _EXTRA_MODULES.items()]
     environment = adapter._environment()
-    if adapter._test_kind == "c":
+    if adapter._test_kind == "c" and _toolchain.system() != "macos":
         items.append(_tool("stdbuf", required,
                            _toolchain.which(_utest.LINE_BUFFERED[0], environment), scope, run))
-    if adapter._setting("c_address_space_limit"):
+    if adapter._setting("c_address_space_limit") and _toolchain.system() == "macos":
+        items.append(_missing("prlimit", required, _LIMIT_ON_LINUX,
+                              "leave c_address_space_limit empty on macOS"))
+    elif adapter._setting("c_address_space_limit"):
         items.append(_tool("prlimit", required, _toolchain.which("prlimit", environment), scope,
                            run))
     mutation = any(name.startswith("mutations.") for name in request.required_operations)

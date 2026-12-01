@@ -47,6 +47,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from langadapter._execution_scope import reraise_unresolved
 from langadapter.outcomes import Outcome
 
 from langadapter.c._recorder import (Command, holders_of, is_link_input, read_record,
@@ -57,8 +58,8 @@ from langadapter.c._toolchain import which
 KINDS = ("configure", "setuptools", "cmake", "make", "flags")
 #: The files that make a project's root a make project.
 MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
-#: How long nm may read one object of the link.
-NM_TIMEOUT_S = 60.0
+#: How long a binutils tool (nm, readelf, objdump) may read one object.
+BINUTILS_TIMEOUT_S = 60.0
 #: The directories a copy of the project leaves out.
 _NOT_COPIED = (".git", ".hg", ".svn", "__pycache__", ".venv", "venv", ".tox")
 #: Compile flags a test file shares with the target: include directories,
@@ -441,7 +442,8 @@ def _flags_build(request: BuildRequest):
         argv = [compiler, *shlex.split(flags), "-c", str(path), "-o", str(output)]
         try:
             done = run(argv, cwd=str(root), env=dict(base), timeout=timeout_s)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as expired:
+            reraise_unresolved(expired)
             return BuildProblem(Outcome.TIMED_OUT, f"compiling {path.relative_to(root)} "
                                 f"reached its timeout of {timeout_s:g} s")
         if done.returncode != 0:
@@ -507,7 +509,8 @@ def _step(run, argv, cwd: str, env, timeout_s, label: str) -> Optional[BuildProb
     the reason ("the build", "the build step")."""
     try:
         done = run(argv, cwd=cwd, env=env, timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
+        reraise_unresolved(expired)
         return BuildProblem(Outcome.TIMED_OUT,
                             f"{label} {' '.join(argv)} reached its timeout of {timeout_s:g} s")
     if done.returncode != 0:
@@ -807,18 +810,38 @@ def _defines_main(source: Path) -> bool:
         return False
 
 
+#: The first bytes of a Mach-O object, by its byte order and word size.
+_MACH_O = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
+           b"\xcf\xfa\xed\xfe")
+
+
+def _main_symbol(path: Path) -> str:
+    """The symbol of C's main in the object at ``path``: ``_main`` in a
+    Mach-O object, whose C names carry a leading underscore, else
+    ``main``."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(4)
+    except OSError:
+        return "main"
+    return "_main" if head in _MACH_O else "main"
+
+
 def _object_has_main(path: Path, run: Run) -> bool:
-    """Whether the object file at ``path`` defines ``main`` (``nm``, found on
+    """Whether the object file at ``path`` defines ``main``, by the symbol
+    ``_main_symbol`` names (``nm``, found on
     the context's PATH). An archive or a shared library is kept, since a
     link takes only the members it needs, and so is an object ``nm`` cannot
     read."""
     if path.suffix != ".o":
         return False
     try:
-        done = run(["nm", "-P", "--defined-only", str(path)], timeout=NM_TIMEOUT_S)
-    except (OSError, subprocess.TimeoutExpired):
+        done = run(["nm", "-P", "--defined-only", str(path)], timeout=BINUTILS_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        reraise_unresolved(error)
         return False
-    return any(line.split()[:2] in (["main", "T"], ["main", "t"])
+    symbol = _main_symbol(path)
+    return any(line.split()[:2] in ([symbol, "T"], [symbol, "t"])
                for line in (done.stdout or "").splitlines() if line.strip())
 
 

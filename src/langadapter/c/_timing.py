@@ -19,6 +19,7 @@ from typing import Callable, List, Mapping, NamedTuple, Optional, Sequence, Tupl
 
 import langadapter as la
 from langadapter import placement, resources
+from langadapter._execution_scope import reraise_unresolved
 from langadapter.runs import Benchmark, BenchmarkRequest, _report_progress
 
 from langadapter.c import _ctest, _programs, _utest
@@ -133,13 +134,15 @@ def measure(request: BenchmarkRequest, steps: Sequence[Step], run: Callable, *,
                     done = run([*prefix, *step.argv], cwd=step.cwd, env=step.env,
                                timeout=remaining if own is None else min(remaining, own),
                                whole=step.whole)
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as expired:
+                    reraise_unresolved(expired)
                     if own is not None and own <= remaining:
                         return result(la.Outcome.TEST_FAILURES,
                                       f"{step.label}: its own timeout of {own:g} s ended it")
                     return result(la.Outcome.TIMED_OUT, f"a repetition reached the timeout of "
                                                         f"{request.timeout_s:g} s")
                 except (OSError, subprocess.SubprocessError) as exc:
+                    reraise_unresolved(exc)
                     return result(la.Outcome.INFRASTRUCTURE_FAILURE,
                                   f"a repetition could not execute: {exc}")
                 native = getattr(done, "native_elapsed_s", None)
@@ -201,6 +204,7 @@ def allowed_cpus(run: Callable, prefix, cwd: str) -> Optional[Tuple[int, ...]]:
     try:
         done = run([*prefix, "grep", "^Cpus_allowed_list:", "/proc/self/status"], cwd=cwd,
                    timeout=60)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as error:
+        reraise_unresolved(error)
         return None
     return resources._status_allowed_cpus(done)

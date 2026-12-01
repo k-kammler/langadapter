@@ -21,7 +21,7 @@ from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple, List
 from langadapter._environment import captured, launch_environment
 from langadapter.execution import ContainerExecutor, Executor
 from langadapter.java._env import JavaEnv, require_mounted_output, remaining
-from langadapter.java._profile import JvmProfile, _jar_version as _version
+from langadapter.java._profile import JvmProfile, _jar_version as _version, release_tuple
 from langadapter._execution_scope import reraise_unresolved
 import re
 import subprocess
@@ -308,6 +308,12 @@ OPENTEST4J = "org.opentest4j:opentest4j:1.3.0"
 #: The Hamcrest a substituted JUnit 4 needs when the project has none.
 HAMCREST = "org.hamcrest:hamcrest-core:1.3"
 LAUNCHER_CLASS = "org.junit.platform.console.ConsoleLauncher"
+#: The oldest JUnit Platform whose console launcher takes every option a run
+#: passes: --fail-if-no-tests came in 1.3 and --disable-banner in 1.4.
+OLDEST_PLATFORM = "1.4"
+#: The first JUnit Platform whose console launcher has the subcommand
+#: execute. An older one takes the same options without it.
+EXECUTE_SINCE = "1.10"
 
 
 @dataclass(frozen=True)
@@ -338,6 +344,7 @@ def toolset(classpath: Sequence[str], environment: Mapping[str, str], *,
     platform = (_version(classpath, "junit-platform-engine")
                 or (JvmProfile.platform_of_jupiter(jupiter_api) if jupiter_api else None)
                 or DEFAULT_PLATFORM)
+    _refuse_old(platform)
     family = JvmProfile.family(platform)
     # A substituted JUnit 4 precedes the project's jar on the run classpath.
     junit4 = _version(classpath, "junit")
@@ -372,6 +379,16 @@ def toolset(classpath: Sequence[str], environment: Mapping[str, str], *,
         overrides = jars[:len(overrides)]
     remaining(deadline, None, "JUnit tool selection")
     return Toolset(platform, jars, overrides, replaced)
+
+
+def _refuse_old(platform: str) -> None:
+    """Refuse a JUnit Platform older than OLDEST_PLATFORM, whose console
+    launcher lacks options every run passes, before any jar is fetched."""
+    if release_tuple(platform) < release_tuple(OLDEST_PLATFORM):
+        raise ToolUnavailable(
+            f"the project's JUnit Platform {platform} is older than {OLDEST_PLATFORM}, the "
+            "oldest whose console launcher takes the options every run passes "
+            "(--fail-if-no-tests and --disable-banner): use JUnit 5.4 or newer")
 
 
 def _reporting_spi(platform: str, environment: Mapping[str, str], *,
@@ -419,17 +436,20 @@ def argfile(path: Path, arguments: Sequence[str]) -> Path:
 
 
 def arguments(classpath: Sequence[str], class_names: Sequence[str],
-              reports: Path, *, jvm_args: Sequence[str] = (),
+              reports: Path, *, platform: str, jvm_args: Sequence[str] = (),
               system_properties: Mapping[str, str] = {},
               executor: Optional[Executor] = None) -> List[str]:
     """The ``java`` arguments that run the classes ``class_names`` with the
-    console launcher, writing its XML reports to ``reports``. Jupiter's
-    parallel execution is off, as under PIT, whatever the project sets."""
+    console launcher of JUnit Platform ``platform``, writing its XML
+    reports to ``reports``: with the subcommand execute from Platform 1.10
+    on, the same options without it before. Jupiter's parallel execution
+    is off, as under PIT, whatever the project sets."""
     require_mounted_output(str(reports), executor)
     reports.mkdir(parents=True, exist_ok=True)
     place = JavaEnv(executor)
+    subcommand = ("execute",) if release_tuple(platform) >= release_tuple(EXECUTE_SINCE) else ()
     return place.java_arguments(
-        classpath, LAUNCHER_CLASS, "execute", "--disable-banner",
+        classpath, LAUNCHER_CLASS, *subcommand, "--disable-banner",
         "--disable-ansi-colors", "--details=none", "--fail-if-no-tests",
         f"--reports-dir={place.translate(reports)}", f"--config={SEQUENTIAL}",
         *(f"--select-class={name}" for name in class_names),
@@ -437,15 +457,16 @@ def arguments(classpath: Sequence[str], class_names: Sequence[str],
 
 
 def launch(java: str, classpath: Sequence[str], class_names: Sequence[str],
-           reports: Path, *, jvm_args: Sequence[str] = (),
+           reports: Path, *, platform: str, jvm_args: Sequence[str] = (),
            system_properties: Mapping[str, str] = {}, cwd: str,
            env: Dict[str, str], timeout: float,
            executor: Optional[Executor] = None) -> Launch:
-    """Run the classes ``class_names`` with the console launcher."""
+    """Run the classes ``class_names`` with the console launcher of JUnit
+    Platform ``platform``."""
     command_file_path = reports.parent / f"{reports.name}.args"
     require_mounted_output(str(command_file_path), executor)
     file = argfile(command_file_path, arguments(
-        classpath, class_names, reports, jvm_args=jvm_args,
+        classpath, class_names, reports, platform=platform, jvm_args=jvm_args,
         system_properties=system_properties, executor=executor))
     command_file = (executor._to_container(str(file))
                     if isinstance(executor, ContainerExecutor) else str(file))

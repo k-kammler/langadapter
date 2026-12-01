@@ -146,7 +146,7 @@ def test_each_fork_measures_in_its_own_copy_of_one_build(warmed):
     identity = result.identity
     assert identity.toolchain.version == "21.0.11"
     assert identity.toolchain.tools == (("junit-platform", "1.14.4"),)
-    assert identity.build_tool == "maven" and identity.jvm_args == ("-Xmx64m", "-ea")
+    assert identity.build_tool == "maven" and identity.runtime_args == ("-Xmx64m", "-ea")
     assert [item.path for item in identity.project_inputs] == ["src/main/java/demo/Calc.java"]
     stages = [event.stage for event in events]
     assert stages[0] == "setup" and stages[-1] == "complete"

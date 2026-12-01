@@ -40,9 +40,8 @@ def test_stored_kills_attribute_to_the_tests_the_run_recorded(tmp_path):
     """Each row's recorded killing tests give their kill tokens as
     test_id_text writes them, matched exactly or by a longer or shorter
     dotted id. Killers no test was recorded for are unmatched, and so are a
-    row's killers stored without killing tests. A pool's kills go to the
-    suite of each test's file, matched there by its qualified name when the
-    pooled file has another name."""
+    row's killers stored without killing tests. The kills of several suites
+    go to the suite of each test's file, matched there as within one suite."""
     matrix = {"mutants": [
         {"id": "a", "killers": ["k1", "k2"], "killing_tests": [
             _killing("tests/test_x.py", "TestX.test_a"), _killing("tests/test_seed_002.py", "test_b")]},
@@ -56,8 +55,8 @@ def test_stored_kills_attribute_to_the_tests_the_run_recorded(tmp_path):
     assert tokens == {"tests.test_x.TestX.test_a": frozenset({"K:a", "K:b"})}
     assert unmatched == ("tests/test_seed_002.py::test_b", "k4", "stored before")
     assert python.pool_kills(matrix, {"test_x.py": 0, "test_seed_002.py": 1},
-                             {0: {"tests.test_x.TestX.test_a"}, 1: {"x.test_y.test_b"}}) == {
-        0: {"tests.test_x.TestX.test_a": {"K:a", "K:b"}}, 1: {"x.test_y.test_b": {"K:a"}}}
+                             {0: {"tests.test_x.TestX.test_a"}, 1: {"tests.test_seed_002.test_b"}}) == {
+        0: {"tests.test_x.TestX.test_a": {"K:a", "K:b"}}, 1: {"tests.test_seed_002.test_b": {"K:a"}}}
     java = _adapter(JavaAdapter, tmp_path)
     tokens, unmatched = java.kill_tokens({"mutants": [{"id": "m", "killers": ["k"], "killing_tests": [
         {"file": "demo/CalcTest.java", "qualname": "CalcTest.Clamping.keepsInside", "params": None,
@@ -1170,6 +1169,32 @@ def test_python_asks_the_import_dir_and_an_interpreter_that_runs_and_is_supporte
     assert PythonAdapter.setup_problem("python_import_root", "none", tmp_path, machine) is None
     assert PythonAdapter.setup_problem("python_executable", "gone", tmp_path, machine) == (
         "this interpreter does not run")
+
+
+@pytest.mark.parametrize("tools", [False, True])
+def test_on_a_mac_apples_python3_is_offered_and_run_only_with_its_tools(tmp_path, monkeypatch,
+                                                                         tools):
+    """On macOS without the Command Line Tools, where xcode-select -p
+    fails, /usr/bin/python3 only opens an installation dialog: the
+    questions neither offer nor run it, also as a typed answer. With them it
+    is offered as any Python on PATH."""
+    from langadapter.python import _questions
+
+    monkeypatch.setattr(_questions, "_platform", lambda: "darwin", raising=False)
+
+    class Mac(_Machine):
+        def run(self, argv, timeout):
+            self.ran.append(list(argv))
+            if argv == ["/usr/bin/xcode-select", "-p"]:
+                return (0, "/Library/Developer/CommandLineTools\n") if tools else (2, "")
+            return super().run(argv, timeout)
+
+    machine = Mac(versions={"/usr/bin/python3": "3.12.4"}, which={"python3": "/usr/bin/python3"})
+    machine.ran = []
+    _root, interpreter = PythonAdapter.setup_questions(tmp_path, machine)
+    assert ("/usr/bin/python3" in interpreter.choices()) is tools
+    assert (interpreter.check("/usr/bin/python3") is None) is tools
+    assert any(argv[0] == "/usr/bin/python3" for argv in machine.ran) is tools
 
 
 def test_python_defaults_to_the_interpreter_inspection_discovers(tmp_path):

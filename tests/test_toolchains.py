@@ -2,6 +2,7 @@
 languages named, the order and the stop at a failing part, the listing and an
 extension's part, with fake parts and no network."""
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -56,6 +57,61 @@ def test_the_system_is_read_from_os_release(tmp_path, monkeypatch, text, expecte
     monkeypatch.setattr(toolchains, "_OS_RELEASE", tmp_path / "absent")
     assert REAL_CURRENT_SYSTEM() is None
 
+
+
+@pytest.mark.parametrize("version, expected", [
+    ("26.1", "macos-26"),
+    ("15.5", "macos-15"),
+    ("10.16", "macos-10"),
+    ("", None),
+])
+def test_a_mac_is_named_by_its_major_version(monkeypatch, version, expected):
+    """A Mac's system is macos-<major>, from its product version, and a Mac
+    whose version cannot be read names none."""
+    import platform
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "mac_ver", lambda: (version, ("", "", ""), ""))
+    assert REAL_CURRENT_SYSTEM() == expected
+
+
+@pytest.mark.parametrize("system", ["macos-26", "macos-28"])
+def test_an_extensions_part_for_a_mac_is_found_by_its_name(monkeypatch, system):
+    """An extension's langadapter_toolchain entry for a Mac is the part of its
+    language there, on a release of the list and on one outside it."""
+    import types
+
+    module = types.ModuleType("mac_extension")
+    module.langadapter_toolchain = {system: "#!/bin/sh\n"}
+    monkeypatch.setitem(sys.modules, "mac_extension", module)
+    extension = types.SimpleNamespace(module="mac_extension", languages=("lua",), kind="file",
+                                      file="lua.py", item="")
+    assert toolchains._parts(system, [extension])["lua"] == ("lua.py", "#!/bin/sh\n", "lua.py")
+
+
+def test_a_mac_release_outside_the_list_has_no_built_in_part():
+    assert toolchains._parts("macos-28") == {}
+
+
+@pytest.mark.parametrize("version, refusal", [
+    ("10.16", "no part for c on macos-10. The parts for a Mac are verified for macos-26 and "
+              "macos-27. The guide lists the steps: "),
+    ("28.0", "no part for c on macos-28. The parts for a Mac are verified for macos-26 and "
+             "macos-27. The guide lists the steps: "),
+    ("", "the product version of this Mac could not be read, and a Mac's parts are found by "
+         "it. The parts for a Mac are verified for macos-26 and macos-27. The guide lists the "
+         "steps: "),
+])
+def test_a_mac_without_a_part_names_the_guide(monkeypatch, capsys, tmp_path, version, refusal):
+    """A Mac of a version without a part, and a Mac whose version cannot be
+    read, exit with status 2 and name the guide."""
+    import platform
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "mac_ver", lambda: (version, ("", "", ""), ""))
+    assert main(["toolchains", "c", "--into", str(tmp_path / "tools")]) == 2
+    assert capsys.readouterr().err == f"langadapter toolchains: {refusal}{toolchains._GUIDE}\n"
+    assert not (tmp_path / "tools").exists()
 
 def test_parts_are_found_by_language_and_system(system):
     assert sorted(toolchains._parts("testos-1")) == ["alpha", "beta", "gamma"]
@@ -338,7 +394,6 @@ def test_the_java_part_keeps_the_checks_downloads_below_the_install_directory(tm
     """The Java part's check fills LangAdapter's tool cache, which java.env
     names for later runs, and the example's Maven repository, both below
     the install directory rather than the home directory."""
-    import re
 
     done, into, _ = _run_through(tmp_path, "java")
     assert done.returncode == 0, done.stderr
@@ -403,9 +458,175 @@ def test_the_c_part_unpacks_another_pin_into_a_directory_of_its_own(tmp_path):
 def test_each_pinned_version_is_named_in_a_download_line(language):
     """A part's download lines, which --list prints, name each version the
     part pins."""
-    import re
 
     text = (toolchains._PARTS / f"{language}.ubuntu-24.04.sh").read_text(encoding="utf-8")
     pins = re.findall(r"^[A-Z]+_(?:VERSION|RELEASE)=(\S+)$", text, flags=re.MULTILINE)
     downloads = [line for line in text.splitlines() if line.startswith(toolchains._DOWNLOAD)]
     assert pins and all(any(pin in line for line in downloads) for pin in pins)
+
+
+#: C's part for every Mac of the list, and where it unpacks Mull, below DIR.
+MAC_PART = toolchains._PARTS / "c.macos.sh"
+MAC_MULL = "c/mull-0.34.2-llvm-18"
+#: A stand-in for Homebrew that has every formula but the one the variable
+#: MISSING names, and gives a formula's prefix below /opt/homebrew/opt.
+BREW = """#!/bin/sh
+if [ "$1" = "--prefix" ]; then echo "/opt/homebrew/opt/$2"; exit 0; fi
+for formula; do :; done
+[ "$formula" = "${MISSING:-}" ] && exit 1
+echo "$formula 1.0"
+"""
+
+
+def _mac(tmp_path, *, machine="arm64", tools="exit 0", **variables):
+    """The variables that make this machine a Mac to the part: uname, the
+    Command Line Tools and Homebrew as stand-ins."""
+    env = _stand_ins(tmp_path, uname=f"#!/bin/sh\necho {machine}\n",
+                     xcode_select=f"#!/bin/sh\n{tools}\n", brew=BREW)
+    return dict(env, **variables)
+
+
+@pytest.mark.parametrize("version, system", [("26.1", "macos-26"), ("27.0", "macos-27")])
+def test_the_built_in_parts_for_a_mac(monkeypatch, capsys, version, system):
+    """On a Mac of the list the built-in parts are C's, Java's and Python's,
+    and the listing of C's part names each download, Homebrew's formulas by
+    the kind formula."""
+    import platform
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "mac_ver", lambda: (version, ("", "", ""), "arm64"))
+    assert sorted(toolchains._parts(system)) == ["c", "java", "python"]
+    assert main(["toolchains", "c", "--list"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"c on {system} (built in):",
+        "  formula: GCC 15 with its gcov, Homebrew's gcc@15, which the part checks and does not "
+        "install",
+        "  formula: LLVM 18 with clang, Homebrew's llvm@18, which the part checks and does not "
+        "install",
+        "  checked: Mull 0.34.2 for LLVM 18, its macOS package from Mull's release, by its SHA-256",
+        "  checked: uv 0.12.1, the aarch64-apple-darwin archive, by its SHA-256",
+        "  pinned: CMake 4.4.4 through uv, from PyPI"]
+
+
+def test_the_python_and_java_parts_for_a_mac_list_their_downloads(monkeypatch, capsys):
+    """Python's and Java's parts for a Mac name each download: uv's and the
+    JDK's archives and Maven checked by the part, the rest pinned."""
+    import platform
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("26.1", ("", "", ""), "arm64"))
+    assert main(["toolchains", "python", "java", "--list"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "python on macos-26 (built in):",
+        "  checked: uv 0.12.1, the aarch64-apple-darwin archive, by its SHA-256",
+        "  pinned: CPython 3.12.13 through uv, which checks it against uv's own checksum",
+        "  pinned: pytest, coverage.py and Cosmic Ray at LangAdapter's pinned versions, from PyPI "
+        "through uv",
+        "java on macos-26 (built in):",
+        "  checked: Temurin JDK 21.0.12.1+1, the macOS AArch64 archive, by its SHA-256",
+        "  checked: Maven 3.9.16, the binary archive, by its SHA-512",
+        "  pinned: JaCoCo, PIT and the JUnit launcher at LangAdapter's pinned versions, from Maven "
+        "Central on the check's first run, into LangAdapter's tool cache below the install "
+        "directory, which java.env names",
+        "  pinned: Maven's build plugins and the example's JUnit 5.14.4, from Maven Central, which "
+        "Maven checks only with a warning, into the example's Maven repository below the install "
+        "directory"]
+
+
+@needs_sh
+@pytest.mark.parametrize("language", ["python", "java"])
+def test_the_python_and_java_parts_for_a_mac_refuse_an_intel_mac(tmp_path, language):
+    """Python's and Java's parts for a Mac run on Apple silicon only, and
+    refuse another processor before they make or fetch anything."""
+    import subprocess
+
+    into = tmp_path / "tools"
+    done = subprocess.run(["sh", str(toolchains._PARTS / f"{language}.macos.sh"), into.as_posix(),
+                           sys.executable, ""], capture_output=True, text=True,
+                          env=_stand_ins(tmp_path, uname="#!/bin/sh\necho x86_64\n"))
+    assert done.returncode == 2
+    assert done.stderr == (f"langadapter toolchains {language} installs Apple silicon (arm64) "
+                           "tools on a Mac, and this machine is x86_64. The guide lists the steps: "
+                           "https://k-kammler.github.io/langadapter/guide/toolchains/\n")
+    assert not into.exists()
+
+
+@needs_sh
+@pytest.mark.parametrize("language, unpacked", [("python", "python/bin/uv"),
+                                                ("java", "java/jdk-21.0.12.1+1")])
+def test_the_python_and_java_parts_for_a_mac_stop_at_another_checksum(tmp_path, language,
+                                                                       unpacked):
+    """Python's and Java's parts for a Mac check each file they fetch with
+    shasum, and a file with another checksum stops them before tar runs."""
+    import subprocess
+
+    fake = tmp_path / "fake-python"
+    fake.write_text(WRONG_DOWNLOAD, encoding="utf-8", newline="\n")
+    fake.chmod(0o755)
+    into = tmp_path / "tools"
+    done = subprocess.run(["sh", str(toolchains._PARTS / f"{language}.macos.sh"), into.as_posix(),
+                           fake.as_posix(), ""], capture_output=True, text=True,
+                          env=_stand_ins(tmp_path, uname="#!/bin/sh\necho arm64\n"))
+    assert done.returncode != 0
+    assert "FAILED" in done.stdout + done.stderr
+    assert not (into / unpacked).exists()
+    assert not (into / f"{language}.env").exists()
+
+
+def test_a_part_for_a_mac_names_no_release():
+    """A Mac part serves every release of the list, so it names none and
+    checks none: the list in the recipe is the only place that names them."""
+    parts = sorted(toolchains._PARTS.glob("*.macos.sh"))
+    assert parts
+    for part in parts:
+        text = part.read_text(encoding="utf-8")
+        assert not re.search(r"macOS \d|macos-\d|sw_vers|mac_ver|productVersion", text), part.name
+
+
+@needs_sh
+@pytest.mark.parametrize("language", ["c", "python", "java"])
+def test_the_part_for_a_mac_reads_as_a_shell_file(language):
+    import subprocess
+
+    done = subprocess.run(["sh", "-n", str(toolchains._PARTS / f"{language}.macos.sh")],
+                          capture_output=True, text=True)
+    assert (done.returncode, done.stderr) == (0, "")
+
+
+@needs_sh
+@pytest.mark.parametrize("machine, tools, missing, status, line", [
+    ("x86_64", "exit 0", "", 2, "langadapter toolchains c installs Apple silicon (arm64) tools on a "
+                                "Mac, and this machine is x86_64. The guide lists the steps: "),
+    ("arm64", "exit 2", "", 1, "xcode-select --install"),
+    ("arm64", "exit 0", "llvm@18", 1, "brew install llvm@18"),
+])
+def test_the_part_for_a_mac_stops_before_anything_without_its_tools(tmp_path, machine, tools,
+                                                                    missing, status, line):
+    """C's part for a Mac refuses an Intel Mac and stops with the exact line
+    that installs the Command Line Tools or a missing Homebrew formula,
+    before it makes or fetches anything, and installs neither."""
+    import subprocess
+
+    into = tmp_path / "tools"
+    done = subprocess.run(["sh", str(MAC_PART), into.as_posix(), sys.executable, ""],
+                          capture_output=True, text=True,
+                          env=_mac(tmp_path, machine=machine, tools=tools, MISSING=missing))
+    assert done.returncode == status
+    assert line in done.stderr and not into.exists()
+
+
+@needs_sh
+def test_the_part_for_a_mac_stops_at_a_download_with_another_checksum(tmp_path):
+    """C's part for a Mac checks Mull's archive against its SHA-256, and a
+    file with another checksum stops it before unzip runs."""
+    import subprocess
+
+    fake = tmp_path / "fake-python"
+    fake.write_text(WRONG_DOWNLOAD, encoding="utf-8", newline="\n")
+    fake.chmod(0o755)
+    into = tmp_path / "tools"
+    done = subprocess.run(["sh", str(MAC_PART), into.as_posix(), fake.as_posix(), ""],
+                          capture_output=True, text=True, env=_mac(tmp_path))
+    assert done.returncode != 0
+    assert "FAILED" in done.stdout + done.stderr
+    assert not (into / MAC_MULL).exists() and not (into / "c.env").exists()

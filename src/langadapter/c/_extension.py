@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from langadapter.c import _toolchain
+
 #: The plugin's module name in the project's interpreter.
 PLUGIN = "langadapter_c_plugin"
 #: The variable that names the plugin's configuration file.
@@ -179,8 +181,12 @@ class Harness:
         found = json.loads(asked.stdout)
         output = self.plugin / f"langadapter_c_counters{found['suffix']}"
         source = Path(__file__).with_name("data") / "counters.c"
+        # On macOS a shared library may not leave the Python symbols
+        # undefined, and a bundle may, as CPython's LDSHARED links there.
+        shared = (["-bundle", "-undefined", "dynamic_lookup"] if _toolchain.system() == "macos"
+                  else ["-shared"])
         done = self.adapter._run(
-            [self.adapter._toolchain().compiler, "-shared", "-fPIC", "-O1",
+            [self.adapter._toolchain().compiler, *shared, "-fPIC", "-O1",
              *(f"-I{include_dir}" for include_dir in found["include"]), str(source), "-o", str(output)],
             timeout=300)
         if done.returncode != 0:

@@ -12,9 +12,9 @@ from langadapter.errors import InvalidRequest
 from langadapter.outcomes import Outcome
 from langadapter.python import project as project_module
 from langadapter.python.adapter import PythonAdapter
-from langadapter.python.project import (
-    _INSTRUMENT_MARKER,
-)
+
+#: The line that opened the determinism instrument in earlier generated suites.
+INSTRUMENT_HEADER = "# Deterministic random state for every test."
 
 
 def _adapter(project, execution=None):
@@ -50,7 +50,7 @@ def test_preparation_options_are_explicit(tmp_path, isolation):
     body = (suite / "conftest.py").read_text(encoding="utf-8")
     assert "LANGADAPTER_MUTATION_SOURCE_ROOT" in body
     assert "TESTUARY_" not in body
-    assert _INSTRUMENT_MARKER not in body
+    assert INSTRUMENT_HEADER not in body
     assert (suite / "pytest.ini").is_file() == isolation
     assert result.isolation_files == ((str(suite / "pytest.ini"),) if isolation else ())
 
@@ -129,21 +129,3 @@ def test_setup_discovery_lists_only_the_test_paths_ancestors(tmp_path):
     ])
     with pytest.raises(InvalidRequest, match="under"):
         loaded_setup_files(child, [sibling / "test_elsewhere.py"])
-
-
-def test_the_instrument_marker_divides_the_shim_from_the_instrument(tmp_path,
-                                                                   carried_instrument):
-    """What precedes the marker in the setup file of a suite delivered with
-    the instrument is the import shim, what follows it the instrument. A
-    prepared setup file has no marker."""
-    suite = tmp_path / "project" / "tests"
-    suite.mkdir(parents=True)
-    _adapter(tmp_path / "project").prepare_suite(str(suite))
-    conftest = suite / "conftest.py"
-    prepared = conftest.read_text(encoding="utf-8")
-    assert _INSTRUMENT_MARKER not in prepared
-    conftest.write_text(prepared + carried_instrument, encoding="utf-8")
-    head, marker, tail = conftest.read_text(encoding="utf-8").partition(_INSTRUMENT_MARKER)
-    assert marker and head.startswith(prepared)
-    assert "LANGADAPTER_MUTATION_SOURCE_ROOT" in head
-    assert "def _deterministic_random" in tail

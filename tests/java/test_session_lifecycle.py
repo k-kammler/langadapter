@@ -42,9 +42,7 @@ def test_pit_session_is_common_and_measures_in_its_prepared_project(adapter, mut
         first = session.run(mutation_request)
         assert len(called) == 1 and called[0][1]
         assert first.outcome is lb.Outcome.TIMED_OUT and first.score() is None
-        assert first.resolution.requested == "measure" and first.resolution.method == "measured"
     assert not session.is_open and session._prepared is None
-    assert native.resolution is None
 
 
 def test_invalid_preflight_preserves_pit_session(adapter, mutation_request, monkeypatch):
@@ -63,7 +61,6 @@ def test_closed_pit_does_not_resolve_paths_or_probe_tools(adapter, mutation_requ
     monkeypatch.setattr(adapter, "_project_file", lambda *args: pytest.fail("closed session resolved target"))
     result = session.run(mutation_request)
     assert result.outcome is lb.Outcome.INFRASTRUCTURE_FAILURE and result.score() is None
-    assert result.resolution.requested == "measure"
     assert result.settings["workers"].value == 1
     session.close()
 

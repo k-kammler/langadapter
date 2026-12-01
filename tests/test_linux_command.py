@@ -227,9 +227,10 @@ def test_final_report_cannot_replace_an_observed_native_exit(harness):
         owner.wait()
     with pytest.raises(ControlError, match="exit changed"):
         owner.close()
-    assert owner.returncode == 7 and not harness.helper.stdout.closed
+    assert owner.returncode == 7 and not owner._closed and harness.helper.stdout.closed
     complete(harness, 7)
     owner.close()
+    assert owner._closed
 
 
 def test_poll_failure_retains_the_actual_handle_and_report(harness):
@@ -356,6 +357,41 @@ def test_a_busy_writer_skips_a_beat_instead_of_ending_the_heartbeat(harness, mon
         owner._lock.release()
     assert owner._heartbeat_error is None
     assert ("pulse",) not in harness.calls
+
+
+@pytest.mark.parametrize("failure", [None, OSError("the renewal failed")])
+def test_a_cancel_during_a_stalled_renewal_returns_at_once_and_is_written_after_it(
+        harness, monkeypatch, failure):
+    """A cancel while a lease renewal holds the control writer, stalled by
+    storage, returns at once, and the renewal writes the request as it
+    ends, also when it fails: the cancel is never dropped."""
+    owner = start(harness)
+    stalled, release = threading.Event(), threading.Event()
+
+    def pulse():
+        stalled.set()
+        release.wait(30)
+        harness.calls.append(("pulse",))
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(harness.control, "pulse", pulse, raising=False)
+    waits = iter([False, True])
+    monkeypatch.setattr(owner._stopped, "wait", lambda seconds: next(waits))
+    beat = _REAL_THREAD(target=owner._beat, daemon=True)
+    beat.start()
+    try:
+        assert stalled.wait(30)
+        began = time.perf_counter()
+        owner.cancel()
+        assert time.perf_counter() - began < 0.5
+        assert ("cancel",) not in harness.calls
+    finally:
+        release.set()
+        beat.join(30)
+        owner._stopped.set()
+    assert not beat.is_alive() and owner._heartbeat_error is failure
+    assert harness.calls[-2:] == [("pulse",), ("cancel",)]
 
 
 def test_a_lease_expiry_names_this_processs_longest_pause_between_renewals(harness, monkeypatch):
@@ -512,29 +548,32 @@ def test_a_renewal_blocked_in_storage_still_lets_a_completed_command_dispose(har
     assert owner._closed and owner.returncode == 0
 
 
-def test_unstopped_heartbeat_cannot_release_streams(harness, monkeypatch):
+def test_an_unstopped_heartbeat_keeps_its_owner_and_closes_the_ended_helpers_streams(
+        harness, monkeypatch):
     owner = start(harness)
     complete(harness)
     monkeypatch.setattr(owner._heartbeat, "join", lambda timeout=None: None)
     with pytest.raises(ControlError, match="heartbeat did not stop") as caught:
         owner.close()
-    assert caught.value._langadapter_linux_command is owner
-    assert not harness.helper.stdout.closed
+    assert caught.value._langadapter_linux_command is owner and not owner._closed
+    assert all(stream.closed for stream in (harness.helper.stdin, harness.helper.stdout,
+                                            harness.helper.stderr))
     owner._heartbeat.alive = False
     owner.close()
+    assert owner._closed
 
 
-def test_unconfirmed_output_keeps_streams_until_the_same_owner_confirms_drain(harness):
+def test_unconfirmed_output_keeps_the_owner_until_the_same_owner_confirms_drain(harness):
     owner = start(harness)
     complete(harness)
     owner._langadapter_output_unconfirmed = True
     with pytest.raises(ControlError, match="output draining remains unconfirmed") as caught:
         owner.close()
-    assert caught.value._langadapter_linux_command is owner
-    assert not harness.helper.stdout.closed
+    assert caught.value._langadapter_linux_command is owner and not owner._closed
+    assert harness.helper.stdout.closed
     owner._langadapter_output_unconfirmed = False
     owner.close()
-    assert harness.helper.stdout.closed
+    assert owner._closed
 
 
 def test_heartbeat_write_failure_is_preserved_and_not_native_success(harness, monkeypatch):
@@ -554,7 +593,7 @@ def test_heartbeat_write_failure_is_preserved_and_not_native_success(harness, mo
     complete(harness)
     with pytest.raises(OSError) as caught:
         owner.close()
-    assert caught.value is original and not harness.helper.stdout.closed
+    assert caught.value is original and not owner._closed and harness.helper.stdout.closed
 
 
 def test_a_helper_that_never_started_closes_as_a_launch_that_left_nothing(harness, monkeypatch):

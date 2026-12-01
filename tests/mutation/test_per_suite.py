@@ -180,7 +180,6 @@ def test_the_reference_runs_every_standalone_request_in_one_operation(suites):
     assert result.implementation == DEFAULT_IMPLEMENTATION
     assert result.outcome is Outcome.COMPLETED and result.reason == ""
     assert list(result.runs) == ["alpha", "beta", "gamma"]
-    assert all(run.resolution.requested == "measure" for run in result.runs.values())
     assert [m.key for m in result.mutants] == [FIRST, SECOND]
     assert result.verdicts("beta") == {FIRST: SuiteVerdict(KILLED_STATUS, ("t::a",)),
                                        SECOND: SuiteVerdict("survived")}
@@ -232,7 +231,7 @@ def test_the_union_row_follows_the_verdict_order(suites, kinds, status):
     assert set(row) == {"id", "line", "operator", "diff", "status", "key", "killer",
                         "killers", "suite_verdicts"}
     # The mutant's key names it in every run of the target, whatever the
-    # engine's ids, so a derived and a measured matrix compare by it.
+    # engine's ids, so the matrices of two runs compare by it.
     assert row["key"] == dataclasses.asdict(FIRST)
     assert (INCOMPLETE_KEY in matrix) == (status == "untested")
 
@@ -325,7 +324,6 @@ def test_a_faster_implementation_answers_and_the_reference_stays_reachable(suite
     session = FastSession(table, table)
     result = session.per_suite(request_for(suites))
     assert result.implementation == "shared_mutant" and session.run_calls == []
-    assert all(run.resolution.requested == "measure" for run in result.runs.values())
     # Only the conformance check asks for the reference of such a session.
     reference = session._per_suite(request_for(suites), fast=False)
     assert reference.implementation == DEFAULT_IMPLEMENTATION and len(session.run_calls) == 3

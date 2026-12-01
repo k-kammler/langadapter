@@ -1,6 +1,6 @@
 """Static analysis of Java test sources that needs no JDK: the
 normalization of declarations a class makes twice, the top-level class
-name, type renames, the static source operations and pooled staging.
+name, type renames and the static source operations.
 
 A generated source can declare a method signature, a field or a nested
 type twice (a rewritten test that kept its old version), which Java
@@ -12,20 +12,12 @@ its name, as a type or as the qualifier of a call, field access or method
 or constructor reference. Package and import declarations, strings, method
 names, annotation element names and labels keep their text. A source that
 also declares a method, variable, parameter, field or annotation element of
-the name cannot be renamed safely. ``rename_class``, ``merge_sources``, the
-merge repair and pooled staging share this rename.
-
-Pooled staging (the adapter's ``stage_pool`` operation) appends its suite's
-slot to every top-level type a suite declares, since suites usually declare
-the same test class in one package. Uses in the suite's files follow, and
-each file takes its public class's new name. Strings and package and import
-declarations keep the old names, so a test that reads its own class name or
-statically imports its own class's member can differ or fail to compile in
-the pool. ``self_references`` lists such references per staged file.
+the name cannot be renamed safely. ``rename_class``, ``merge_sources`` and
+the merge repair share this rename.
 """
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple, Dict, Sequence, Union
+from typing import Any, List, Optional, Tuple, Dict
 from langadapter import _treesitter
 from langadapter.sources import (
     Edit,
@@ -34,12 +26,6 @@ from langadapter.sources import (
     SourceObservation,
     SourceStatus,
     SuiteNormalization,
-    PoolMember,
-    StagedFile,
-    StagedPool,
-    check_members,
-    check_setup,
-    unique_paths,
 )
 from langadapter.java._sources import (
     FUNC_KINDS,
@@ -51,9 +37,6 @@ from langadapter.java._sources import (
     CLASS_KINDS,
 )
 import hashlib
-import re
-from pathlib import PurePosixPath
-from langadapter.java._java_source import declared_package
 
 
 #: Declarations whose ``name`` field binds a variable.
@@ -256,107 +239,3 @@ def _types(source: str) -> Optional[List[str]]:
     if root.has_error:
         return None
     return [_treesitter.name(node) for node in root.named_children if node.type in CLASS_KINDS]
-
-
-#: The methods that read a class's name at run time.
-_NAME_READERS = frozenset({"getSimpleName", "getCanonicalName", "getTypeName"})
-
-
-def _self_references(source: str, names: Sequence[str]) -> Tuple[str, ...]:
-    """Where ``source`` refers to its suite's type ``names`` in a way the
-    rename does not follow: a name in a string, a class name read at run
-    time, or an import of its own class (which can fail to compile)."""
-    root = _treesitter.parse(GRAMMAR, source).root_node
-    words = {name: re.compile(r"(?<!\w)" + re.escape(name) + r"(?!\w)") for name in names}
-    found = set()
-    for node in _treesitter.walk(root):
-        text = node.text.decode("utf-8", "replace")
-        if node.type == "string_literal":
-            found.update(f"names its class {name} in a string"
-                         for name, word in words.items() if word.search(text))
-        elif node.type == "import_declaration":
-            found.update(f"imports its own class {name}" for name in names
-                         if re.search(r"\." + re.escape(name) + r"(?!\w)", text))
-        elif node.type == "method_invocation":
-            called = node.child_by_field_name("name")
-            called = called.text.decode("utf-8", "replace") if called is not None else ""
-            owner = node.child_by_field_name("object")
-            if called in _NAME_READERS or (called == "getName" and owner is not None and (
-                    owner.type == "class_literal" or (
-                        owner.type == "method_invocation"
-                        and owner.child_by_field_name("name") is not None
-                        and owner.child_by_field_name("name").text == b"getClass"))):
-                found.add("reads a class name at run time")
-    return tuple(sorted(found))
-
-
-def _stage_pool(members: Sequence[PoolMember],
-               setup: Sequence[Tuple[str, str]] = (),
-               ) -> Union[StagedPool, SourceObservation]:
-    """The pool of ``members`` with the shared ``setup`` files, or an
-    observation of why it cannot be staged: a file that is not Java, does
-    not parse, is not named for its public class or has types that cannot
-    be renamed safely, or names or staged paths that would still collide."""
-    members = check_members(members)
-    setup = check_setup(setup)
-    declared: Dict[int, List[str]] = {}
-    for index, member in enumerate(members):
-        if PurePosixPath(member.name).suffix != ".java":
-            return SourceObservation(SourceStatus.UNSUPPORTED,
-                                     reason=f"{member.name} is not a Java file")
-        types = _types(member.source)
-        if types is None:
-            return SourceObservation(
-                SourceStatus.PARSE_ERROR,
-                reason=f"{member.name} of suite {member.slot} does not parse")
-        top = top_class_name(member.source)
-        if not top or PurePosixPath(member.name).stem != top:
-            return SourceObservation(
-                SourceStatus.UNSUPPORTED,
-                reason=f"{member.name} of suite {member.slot} is not named for its "
-                       f"public class ({top or 'none'})")
-        declared[index] = types
-    renames: Dict[str, Dict[str, str]] = {}
-    for index, member in enumerate(members):
-        for name in declared[index]:
-            renames.setdefault(member.slot, {})[name] = f"{name}_{member.slot}"
-    files = []
-    staged_types: List[str] = []
-    for index, member in enumerate(members):
-        pairs = renames.get(member.slot, {})
-        own = {name for i, m in enumerate(members) if m.slot == member.slot
-               for name in declared[i]}
-        clash = sorted(new for new in pairs.values() if new in own)
-        if clash:
-            return SourceObservation(
-                SourceStatus.UNSUPPORTED,
-                reason=f"suite {member.slot} already declares {', '.join(clash)}")
-        text = member.source
-        for old, new in pairs.items():
-            edits, reason = _type_edits(
-                _treesitter.parse(GRAMMAR, text).root_node, old, new)
-            if edits is None:
-                return SourceObservation(
-                    SourceStatus.UNSUPPORTED,
-                    reason=f"{member.name} of suite {member.slot}: the type {old} "
-                           f"cannot be renamed safely: {reason}")
-            text = apply_edits(text, edits)
-        package = declared_package(member.source)
-        staged_types.extend(f"{package}.{pairs[name]}" if package else pairs[name]
-                            for name in declared[index])
-        path = PurePosixPath(member.name)
-        top = top_class_name(member.source)
-        files.append(StagedFile(member.slot, path.as_posix(),
-                                (path.parent / f"{pairs[top]}.java").as_posix(), text,
-                                tuple(sorted(pairs.items())),
-                                _self_references(member.source, sorted(pairs))))
-    repeated = sorted({name for name in staged_types if staged_types.count(name) > 1})
-    if repeated:
-        return SourceObservation(
-            SourceStatus.UNSUPPORTED,
-            reason=f"the pooled types would collide: {', '.join(repeated)}")
-    pool = StagedPool(tuple(files), setup)
-    issue = unique_paths(pool, by_name=False)
-    if issue is not None:
-        return SourceObservation(SourceStatus.UNSUPPORTED, reason=issue)
-    return pool

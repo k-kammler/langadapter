@@ -48,9 +48,11 @@ references list the same settings.
 ### Java projects
 
 Set these in `ProjectContext.environment`, which is where the Java adapter
-looks for them. `LANGADAPTER_JAVA_TOOLS` and `LANGADAPTER_JAVA_TOOLS_OFFLINE`
-are also read from the calling process's environment when the context lacks
-them, unless its environment is captured
+looks for them. The `langadapter` command makes its own context, which takes
+`LANGADAPTER_MAVEN`, `LANGADAPTER_GRADLE` and `LANGADAPTER_BUILD_JAVA_HOME`
+from the calling process's environment. `LANGADAPTER_JAVA_TOOLS` and
+`LANGADAPTER_JAVA_TOOLS_OFFLINE` are also read from the calling process's
+environment when the context lacks them, unless its environment is captured
 (`Environment(..., inherit=False)`). A captured environment's default cache
 lies below its own `HOME`, or `USERPROFILE` on Windows. In a container they
 are read on the host, where the tool cache stays: from

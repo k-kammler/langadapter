@@ -56,7 +56,6 @@ def test_independent_partial_adapter_uses_unsupported_defaults(tmp_path, mutatio
             assert not session.is_open
             result = session.run(mutation_request)
             assert result.outcome is lb.Outcome.UNSUPPORTED and result.score() is None
-            assert result.resolution.method == "measured"
         assert not session.is_open
         assert all(not item.supported for item in adapter.operation_capabilities()
                    if item.name.startswith("mutations."))
@@ -75,15 +74,12 @@ def test_missing_runtime_does_not_hide_known_native_engine(tmp_path, language, e
         assert session.outcome is lb.Outcome.MISSING_SETUP and session.workers_started == 0
         result = session.run(mutation_request)
         assert result.outcome is lb.Outcome.MISSING_SETUP and result.score() is None
-        assert result.resolution.requested == "measure" and result.resolution.method == "measured"
     capabilities = {item.name: item for item in adapter.operation_capabilities()}
     assert capabilities["mutations.engines"].readiness is None
     assert not capabilities["mutations.engines"].execution_backed
     assert capabilities["mutations.operators"].readiness is lb.Availability.MISSING_SETUP
     measured = capabilities["mutations.run"]
-    assert measured.resolution_methods == ("measured",)
     assert measured.evidence_granularity == ("aggregate", "per_mutant", "per_test")
-    assert "mutations.derive" not in capabilities
 
 
 @pytest.mark.parametrize("language,engine", [("python", "cosmic_ray"), ("java", "pit")])
@@ -145,7 +141,6 @@ def test_native_calls_preserve_options_catalogue_and_common_session(tmp_path, la
         assert measured.outcome is lb.Outcome.TIMED_OUT and measured.score() is None
         assert actual.requests == [mutation_request]
     assert received == [engine, (engine, options)]
-    assert measured.resolution.requested == "measure" and measured.resolution.method == "measured"
     assert adapter.mutations.supports("run")
 
 
@@ -193,6 +188,36 @@ def test_an_extension_implements_mutation_by_its_hooks(tmp_path):
     assert not adapter.mutations.supports("operators")
     with adapter.mutations.open_session("example") as session:
         assert isinstance(session, MutationSession)
+
+
+@pytest.mark.parametrize("target", ["../outside.py", "/outside.py", "absolute"])
+def test_a_target_outside_the_project_is_refused_before_the_engine(tmp_path, target):
+    """A session refuses a target that leads out of the project, by ".."
+    or by a root without a drive on Windows, before its engine sees it, and
+    stays usable for a target inside."""
+    from langadapter.mutation import BudgetedSuite, PerSuiteRequest
+
+    class Extension(lb.LangAdapter):
+        native_mutation_engines = ("example",)
+
+        def open_mutation_session(self, engine, **options):
+            return FixtureSession()
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "test_target.py").write_text("def test_value(): pass\n", encoding="utf-8")
+    outside = str(tmp_path / "outside.py") if target == "absolute" else target
+    suite = lb.Suite(str(root), ("test_target.py",))
+    adapter = Extension(lb.ProjectContext(str(root), lb.Interpreter(path=sys.executable)))
+    with adapter.mutations.open_session("example") as session:
+        with pytest.raises(lb.InvalidRequest, match="target: .* lies outside the project"):
+            session.run(MutationRequest(outside, suite))
+        with pytest.raises(lb.InvalidRequest, match="target: .* lies outside the project"):
+            session.per_suite(PerSuiteRequest(outside, (BudgetedSuite("one", suite),)))
+        assert session.requests == []
+        inside = session.run(MutationRequest(str(root / "target.py"), suite))
+        assert inside.outcome is lb.Outcome.TIMED_OUT
+        assert [request.target for request in session.requests] == [str(root / "target.py")]
 
 
 def test_an_extension_checks_its_engine_options_in_the_public_hook(tmp_path):

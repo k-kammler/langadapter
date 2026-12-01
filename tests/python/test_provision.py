@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,7 +23,8 @@ def _fake_uv(monkeypatch, tmp_path, recorded, *, venv_exit=0, install_exit=0,
              install_timeout=False):
     """A fake uv run by the process-tree runner: `uv venv` creates the
     python file and exits with ``venv_exit``, `uv pip install` exits with
-    ``install_exit`` or runs out of time. Each call records its argv, env
+    ``install_exit`` or runs out of time, its stopped command left running
+    with ``install_timeout`` "unresolved". Each call records its argv, env
     and timeout."""
     uv = tmp_path / "uv.exe"
     uv.write_text("", encoding="utf-8")
@@ -38,8 +40,12 @@ def _fake_uv(monkeypatch, tmp_path, recorded, *, venv_exit=0, install_exit=0,
             python.parent.mkdir(parents=True, exist_ok=True)
             python.write_text("", encoding="utf-8")
         elif install_timeout:
-            raise subprocess.TimeoutExpired(cmd, kw["timeout"], output="",
-                                            stderr="Resolving dependencies")
+            error = subprocess.TimeoutExpired(cmd, kw["timeout"], output="",
+                                              stderr="Resolving dependencies")
+            if install_timeout == "unresolved":
+                error._langadapter_command = SimpleNamespace(
+                    _langadapter_command_disposed=False)
+            raise error
 
         class Done:
             returncode = venv_exit if venv else install_exit
@@ -177,6 +183,20 @@ def test_the_commands_share_a_time_limit_a_waiting_provisioning_outlasts(monkeyp
     (_venv, _env, first), (_install, _env, second) = recorded
     assert second <= first <= _provision.PROVISION_SECONDS < _provision.LOCK_WAIT_SECONDS
     assert list((tmp_path / "venvs").iterdir()) == []
+
+
+def test_an_install_whose_stopped_uv_may_still_run_raises_its_timeout(monkeypatch, tmp_path):
+    """An install whose stop is unconfirmed raises the timeout with its
+    command, as every operation does, and leaves the environment's
+    directory and its lock to that command, which may still write to it."""
+    recorded: list = []
+    _fake_uv(monkeypatch, tmp_path, recorded, install_timeout="unresolved")
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        _provision.provision("3.10", None, store=tmp_path / "venvs", name="demo")
+    assert caught.value._langadapter_command._langadapter_command_disposed is False
+    (kept,) = [path for path in (tmp_path / "venvs").iterdir()
+               if path.name.startswith("demo-") and path.is_dir()]
+    assert (tmp_path / "venvs" / f".{kept.name}.lock").is_dir()
 
 
 def test_a_lock_another_provisioning_holds_makes_this_one_wait_and_stop(monkeypatch, tmp_path):

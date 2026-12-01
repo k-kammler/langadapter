@@ -27,7 +27,7 @@ def _result(samples, *, outcome=Outcome.COMPLETED, warmup_ns=999_000_000):
     identity = WarmedBenchmarkIdentity(
         suite=(), project_inputs=(), toolchain=ToolchainIdentity("java", "fixture"),
         execution=ExecutionIdentity("local"), build_tool=None, build_version=None,
-        engine_version=None, jvm_args=(), runner_options=(), mode="warmed_jvm",
+        engine_version=None, runtime_args=(), runner_options=(), mode="warmed_jvm",
         timing_boundary="junit_launcher_execute", state_policy="native_lifecycle",
         forks=forks_requested, warmup_runs=1, runs=runs, iteration_timeout_s=2,
         total_timeout_s=60, startup_timeout_s=30, requested_cpus=None, serialize=True)
@@ -80,7 +80,7 @@ def test_warmups_operation_duration_and_outliers_never_change_sample_membership(
     assert result.sample_max_ms == 999.999999
     assert result.sample_min_ms == 0.000001
     assert result.forks[0].mean_ms == pytest.approx(1000.000002 / 3)
-    assert result.operation_elapsed_s == 123 and result.comparison == "not_assessed"
+    assert result.operation_elapsed_s == 123
     assert result.iterations[0].elapsed_ns == 10**12
     assert result.diagnostics == original.diagnostics
 

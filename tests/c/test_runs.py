@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -33,8 +32,18 @@ UTEST_MAIN()
 """
 
 
+@pytest.fixture(params=["linux", "macos"])
+def system(request, monkeypatch):
+    """The system whose branch the adapter takes: Linux's stdbuf, or macOS's
+    line-buffering object, which this Linux's GCC builds too."""
+    from langadapter.c import _toolchain
+
+    monkeypatch.setattr(_toolchain, "system", lambda: request.param)
+    return request.param
+
+
 def test_a_crash_ends_only_its_own_test_and_the_others_keep_their_outcomes(project, adapter,
-                                                                          suite):
+                                                                          suite, system):
     root = project("calc_make")
     run = adapter(root).run_suite(SuiteRunRequest(suite("""\
 #include <stddef.h>
@@ -199,6 +208,59 @@ def test_a_target_its_build_names_with_a_leading_dot_keeps_its_coverage(project,
     assert run.outcome is la.Outcome.COMPLETED, run.reason
     assert set(run.coverage.covered) == {6, 7, 8, 10, 13}
 
+
+
+def test_the_build_dir_lies_below_the_temporary_dirs_physical_path(project, adapter, suite,
+                                                                  tmp_path, monkeypatch):
+    """With the temporary directory behind a link, as macOS's lies below
+    /var, the build directory's path holds no link, and a coverage run names
+    the target's lines."""
+    import os
+    import tempfile
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(link))
+    monkeypatch.setenv("TMPDIR", str(link))
+    tested = adapter(project("calc_make"))
+    run = tested.run_suite(SuiteRunRequest(suite(CLAMP_TESTS), timeout_s=120,
+                                           coverage_target="src/calc.c"))
+    assert run.outcome is la.Outcome.COMPLETED, run.reason
+    assert set(run.coverage.covered) == {6, 7, 8, 10, 13}
+    build_dir = tested._build_dir()
+    assert (build_dir.parent, os.path.realpath(build_dir)) == (real, str(build_dir))
+
+
+def test_on_macos_a_processor_set_is_unsupported_whatever_path_holds(project, suite, tmp_path,
+                                                                     monkeypatch):
+    """On macOS a C benchmark with a processor set is unsupported by the
+    system, also with a program named taskset on PATH, and no repetition
+    runs. Where /proc is missing, a benchmark records no allowed processors."""
+    import os
+    import shutil
+    import subprocess
+
+    from langadapter.c import _timing, _toolchain
+    from langadapter.c.adapter import CAdapter
+    from langadapter.runs import BenchmarkRequest
+
+    monkeypatch.setattr(_toolchain, "system", lambda: "macos")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "taskset").write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+    (tools / "taskset").chmod(0o755)
+    context = la.ProjectContext(
+        root=str(project("calc_make")), interpreter=la.Interpreter(path=shutil.which("gcc")),
+        environment=la.Environment({"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}))
+    timed = CAdapter(context).tests.benchmark(BenchmarkRequest(suite(CLAMP_TESTS), runs=1,
+                                                               timeout_s=120, cpus="0"))
+    assert (timed.outcome, timed.reason, timed.times_ms) == (
+        la.Outcome.UNSUPPORTED, "a processor set needs taskset, which this machine does not have",
+        ())
+    no_proc = subprocess.CompletedProcess(["grep"], 2, "", "grep: /proc/self/status: No such file")
+    assert _timing.allowed_cpus(lambda argv, cwd, timeout: no_proc, [], str(tmp_path)) is None
 
 #: A gcovr package that logs its arguments to GCOVR_LOG and runs the real gcovr.
 GCOVR_SHIM = """\
@@ -1521,6 +1583,88 @@ def test_a_link_error_names_the_test_file_as_the_model_knows_it(project, adapter
     assert not _work_paths(run), _work_paths(run)
 
 
+def _break_target(root: Path) -> None:
+    """Add a function without the semicolon of its return to src/calc.c."""
+    calc = root / "src" / "calc.c"
+    calc.write_text(calc.read_text(encoding="utf-8") + "\nlong broken(void) { return 1 }\n",
+                    encoding="utf-8")
+
+
+def test_a_target_that_does_not_compile_fails_the_collection(project, adapter, suite):
+    """A target that stops compiling after its build was recorded fails the
+    run's collection, as a Python target that does not import: the reason
+    names the target, its detail holds GCC's error lines, and the run
+    carries the compile_error diagnostic."""
+    from langadapter.runs import RunDiagnostic
+
+    root = project("calc_make")
+    c = adapter(root)
+    tests = suite(CLAMP_TESTS)
+    assert c.run_suite(SuiteRunRequest(tests, timeout_s=120)).outcome is la.Outcome.COMPLETED
+    _break_target(root)
+    run = c.run_suite(SuiteRunRequest(tests, timeout_s=120))
+    assert run.outcome is la.Outcome.COLLECTION_FAILED, run.reason
+    assert run.reason == "the target src/calc.c does not compile with its build's flags"
+    assert run.diagnostics == (RunDiagnostic("compile_error", run.reason),)
+    assert any(line.startswith("src/calc.c:") and "error: expected" in line
+               for line in run.reason_detail), run.reason_detail
+    assert run.tests == ()
+
+
+def test_a_flags_build_of_a_target_that_does_not_compile_fails_the_collection(
+        project, adapter, suite):
+    """A flags build compiles the target alone, so a target that does not
+    compile fails the first run's collection."""
+    from langadapter.runs import RunDiagnostic
+
+    root = project("calc_flags")
+    calc = root / "calc.c"
+    calc.write_text(calc.read_text(encoding="utf-8") + "\nint broken(void) { return 1 }\n",
+                    encoding="utf-8")
+    run = adapter(root).run_suite(SuiteRunRequest(suite(
+        '#include "utest.h"\n#include "calc.h"\n\nUTEST(calc, adds) {\n'
+        "    ASSERT_EQ(5, add(2, 3));\n}\n\nUTEST_MAIN()\n"), timeout_s=120))
+    assert run.outcome is la.Outcome.COLLECTION_FAILED, run.reason
+    assert run.reason == "the target calc.c does not compile with its build's flags"
+    assert run.diagnostics == (RunDiagnostic("compile_error", run.reason),)
+
+
+@pytest.mark.parametrize("operation", ["run_as_delivered", "benchmark", "per_test_evidence"])
+def test_timing_and_evidence_of_a_target_that_does_not_compile_fail_the_collection(
+        project, adapter, suite, operation):
+    from langadapter.runs import RunDiagnostic
+
+    root = project("calc_make")
+    c = adapter(root)
+    tests = suite(CLAMP_TESTS)
+    assert c.run_suite(SuiteRunRequest(tests, timeout_s=120)).outcome is la.Outcome.COMPLETED
+    _break_target(root)
+    if operation == "run_as_delivered":
+        result = c.tests.run_as_delivered(SuiteRunRequest(tests, timeout_s=120), sources=None)
+        assert result.diagnostics == (RunDiagnostic("compile_error", result.reason),)
+    elif operation == "benchmark":
+        result = c.tests.benchmark(BenchmarkRequest(tests, runs=1, timeout_s=120))
+        assert result.times_ms == ()
+    else:
+        result = c.per_test_evidence(PerTestEvidenceRequest(tests, target="src/calc.c",
+                                                            timeout_s=120))
+    assert result.outcome is la.Outcome.COLLECTION_FAILED, result.reason
+    assert result.reason.startswith(
+        "the target src/calc.c does not compile with its build's flags"), result.reason
+
+
+def test_a_target_that_does_not_compile_when_its_build_is_recorded_fails_the_build(
+        project, adapter, suite):
+    """A make build recorded while its target does not compile fails the
+    build step itself: an infrastructure failure with the step's reason."""
+    root = project("calc_make")
+    _break_target(root)
+    run = adapter(root).run_suite(SuiteRunRequest(suite(CLAMP_TESTS), timeout_s=120))
+    assert run.outcome is la.Outcome.INFRASTRUCTURE_FAILURE, run.reason
+    assert run.reason.startswith("the build make"), run.reason
+    assert "failed (exit 2)" in run.reason, run.reason
+
+
 def test_a_runs_time_is_its_test_processes_alone(project, adapter, suite):
     """A run's time is its test processes', from before the first to after
     the last: the project's build, the compiles and the link before them are
@@ -1738,11 +1882,13 @@ def test_without_the_extra_for_c_runs_are_missing_setup(project, adapter, suite,
     assert (report.outcome, report.reason) == (la.Outcome.MISSING_SETUP, reason)
 
 
-def test_on_a_system_other_than_linux_runs_are_missing_setup(project, suite, monkeypatch):
+def test_on_a_system_other_than_linux_and_macos_runs_are_missing_setup(project, suite,
+                                                                       monkeypatch):
+    from langadapter.c import _toolchain
     from langadapter.c.adapter import CAdapter
 
-    monkeypatch.setattr(sys, "platform", "darwin")
-    reason = "the C adapter runs on Linux only in this version"
+    monkeypatch.setattr(_toolchain, "system", lambda: "freebsd")
+    reason = "the C adapter runs on Linux and macOS in this version"
     tested = CAdapter(la.ProjectContext(root=str(project("calc_make")),
                                         interpreter=la.Interpreter(path="/usr/bin/gcc")))
     run = tested.run_suite(SuiteRunRequest(suite(CLAMP_TESTS), timeout_s=120))
@@ -1831,6 +1977,97 @@ def test_gcovs_version_is_a_word_of_its_line(tmp_path, version, line):
     other = _toolchain.probe(gcc, run("9.9.9"))
     assert isinstance(other, _toolchain.ToolchainProblem)
     assert f"is version {version}" in other.reason
+
+
+#: The first line Apple's clang gives for --version.
+APPLE_CLANG = "Apple clang version 17.0.0 (clang-1700.0.13.5)"
+
+
+@pytest.mark.parametrize("system, sentence", [
+    ("linux", ""),
+    ("macos", ". On macOS cc and gcc are Apple's clang, so set CC or c_compiler to "
+              "Homebrew's gcc-N"),
+])
+def test_clang_is_refused_and_on_macos_the_refusal_names_homebrews_gcc(monkeypatch, system,
+                                                                       sentence):
+    """The clang refusal keeps its text, and on macOS one sentence after it
+    names Homebrew's GCC through CC or c_compiler."""
+    import subprocess
+
+    from langadapter.c import _toolchain
+
+    monkeypatch.setattr(_toolchain, "system", lambda: system)
+    found = _toolchain.probe("/usr/bin/cc", lambda argv: subprocess.CompletedProcess(
+        argv, 0, APPLE_CLANG + "\n", ""))
+    assert found == _toolchain.ToolchainProblem(
+        f"the compiler /usr/bin/cc is clang ({APPLE_CLANG}); this version of the C adapter "
+        "supports GCC with gcov only" + sentence)
+
+
+def test_homebrews_gcc_with_its_gcov_is_the_toolchain_on_macos(tmp_path, monkeypatch):
+    """On macOS Homebrew's gcc-N with gcov-N beside it is the toolchain, its
+    version a word of gcov's line."""
+    import subprocess
+
+    from langadapter.c import _toolchain
+
+    monkeypatch.setattr(_toolchain, "system", lambda: "macos")
+    for name in ("gcc-14", "gcov-14"):
+        (tmp_path / name).write_text("#!/bin/sh\n", encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    gcc = str(tmp_path / "gcc-14")
+    answers = {(gcc, "--version"): "gcc-14 (Homebrew GCC 14.2.0_1) 14.2.0\n",
+               (gcc, "-dumpfullversion"): "14.2.0\n",
+               (str(tmp_path / "gcov-14"), "--version"): "gcov (Homebrew GCC 14.2.0_1) 14.2.0\n"}
+    found = _toolchain.probe(gcc, lambda argv: subprocess.CompletedProcess(
+        argv, 0, answers[(argv[0], argv[1])], ""))
+    assert found == _toolchain.Toolchain(gcc, "gcc-14 (Homebrew GCC 14.2.0_1) 14.2.0",
+                                         "14.2.0", str(tmp_path / "gcov-14"))
+
+
+#: The first bytes of a 64-bit Mach-O object and of an ELF object.
+MACH_O = b"\xcf\xfa\xed\xfe"
+ELF = b"\x7fELF"
+
+
+def _located(tmp_path, link, symbols):
+    """The target build ``_build.locate`` finds in a recorded compile of
+    calc.c and the recorded ``link``, nm giving ``symbols`` by object."""
+    import subprocess
+
+    from langadapter.c import _build
+    from langadapter.c._recorder import Command
+
+    command_dir = str(tmp_path)
+    commands = (Command(command_dir, "gcc", ("-c", "calc.c", "-o", "calc.o"), 0),
+                Command(command_dir, "gcc", link, 0))
+
+    def nm(argv, timeout):
+        return subprocess.CompletedProcess(argv, 0, symbols.get(Path(argv[-1]).name, ""), "")
+    return _build.locate(commands, tmp_path / "calc.c", "make", tmp_path, nm)
+
+
+def test_a_projects_own_dylib_is_an_input_of_the_test_link(tmp_path):
+    """A recorded link that names the project's own .dylib by path keeps it
+    among a test program's link inputs, as a .so."""
+    located = _located(tmp_path, ("calc.o", "libutil.dylib", "libmore.so.1", "-o", "app"), {})
+    assert located.link_inputs == (tmp_path / "libutil.dylib", tmp_path / "libmore.so.1")
+
+
+@pytest.mark.parametrize("head, symbol, kept", [
+    (MACH_O, "_main", False),
+    (ELF, "main", False),
+    (ELF, "_main", True),
+])
+def test_main_is_found_by_its_symbol_in_the_objects_format(tmp_path, head, symbol, kept):
+    """An object that defines C's main leaves a test program's link: by the
+    symbol _main in a Mach-O object, whose C names carry a leading
+    underscore, and by main in an ELF object, where _main is another
+    function."""
+    (tmp_path / "main.o").write_bytes(head + bytes(60))
+    located = _located(tmp_path, ("main.o", "calc.o", "-o", "app"),
+                       {"main.o": f"{symbol} T 0000000000000000 0000000000000010\n"})
+    assert located.link_inputs == ((tmp_path / "main.o",) if kept else ())
 
 
 def test_a_target_compiled_to_an_os_object_is_replaced_in_its_link(tmp_path):
@@ -2157,7 +2394,8 @@ def test_tests_that_write_more_than_is_kept_leave_every_verdict(project, adapter
         assert "bytes of the test output omitted ...]" in run.output
 
 
-def test_a_crash_ends_the_delivered_program_in_the_test_it_ran(project, adapter, suite):
+def test_a_crash_ends_the_delivered_program_in_the_test_it_ran(project, adapter, suite,
+                                                               system):
     run = _delivered(adapter(project("calc_make")), suite("""\
 #include <stddef.h>
 #include "utest.h"
@@ -2251,29 +2489,6 @@ def test_a_reverse_delivered_order_is_refused_for_c_tests(project, adapter):
     c = adapter(project("calc_make"))
     assert c.delivered_order_refusal(False) is None
     assert "reverse-order run is not offered for C tests" in c.delivered_order_refusal(True)
-
-
-def test_a_staged_pool_runs_each_suites_file_under_its_staged_name(
-        project, adapter, tmp_path):
-    from langadapter.sources import PoolMember
-
-    c = adapter(project("calc_make"))
-    second = CLAMP_TESTS.replace("EXPECT_EQ(5L, clamp(5, 0, 10));",
-                                 "EXPECT_EQ(6L, clamp(5, 0, 10));")
-    pool = c.stage_pool([PoolMember("s1", "test_calc.c", CLAMP_TESTS),
-                         PoolMember("s2", "test_calc.c", second)])
-    pool_dir = tmp_path / "pool"
-    pool_dir.mkdir()
-    run = c.run_suite(SuiteRunRequest(pool.write(str(pool_dir)), timeout_s=120,
-                                      coverage_target="src/calc.c"))
-    verdicts = {t.test.text: t.outcome for t in run.tests}
-    assert verdicts == {
-        "test_calc_s1.c::clamp.below_the_range": "passed",
-        "test_calc_s1.c::clamp.inside_the_range": "passed",
-        "test_calc_s2.c::clamp.below_the_range": "passed",
-        "test_calc_s2.c::clamp.inside_the_range": "failed"}
-    failed = next(t.test for t in run.tests if t.outcome == "failed")
-    assert pool.original_test(failed)[0] == "s2"
 
 
 CRASHING = """\
@@ -2505,3 +2720,26 @@ def test_the_readiness_report_names_a_missing_stdbuf(project, adapter, monkeypat
     assert c.execution_setup_issue() == STDBUF_MISSING
     report = c.capabilities()
     assert (report.outcome, report.reason) == (la.Outcome.MISSING_SETUP, STDBUF_MISSING)
+
+
+def test_the_line_buffering_object_keeps_a_line_before_a_crash_with_its_variable(tmp_path):
+    """A program that holds data/line_buffered.c, prints a line into a pipe
+    and aborts keeps that line with _STDBUF_O=L, and loses it without the
+    variable, its stdout then fully buffered."""
+    import os
+    import subprocess
+    from importlib import resources
+
+    source = resources.files("langadapter.c") / "data" / "line_buffered.c"
+    program = tmp_path / "program.c"
+    program.write_text('#include <stdio.h>\n#include <stdlib.h>\n'
+                       'int main(void) { printf("before the crash\\n"); abort(); }\n',
+                       encoding="utf-8")
+    binary = tmp_path / "program"
+    subprocess.run(["gcc", str(source), str(program), "-o", str(binary)], check=True)
+    plain = {name: value for name, value in os.environ.items() if name != "_STDBUF_O"}
+    kept = subprocess.run([str(binary)], capture_output=True, text=True,
+                          env=dict(plain, _STDBUF_O="L"))
+    lost = subprocess.run([str(binary)], capture_output=True, text=True, env=plain)
+    assert (kept.returncode, kept.stdout) == (-6, "before the crash\n")
+    assert (lost.returncode, lost.stdout) == (-6, "")

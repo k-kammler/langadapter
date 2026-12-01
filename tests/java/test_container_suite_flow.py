@@ -798,8 +798,6 @@ def test_container_pit_session_routes_tools_target_and_full_measured_lineage(mut
     assert {mutant.key.file for mutant in first.mutants} == {"Calc.java"}
     assert {mutant.row["native_status"] for mutant in first.mutants} == {"KILLED", "SURVIVED"}
     assert first.mutants[0].killing_tests[0].qualname == "CalcTest.passes"
-    assert first.resolution == second.resolution
-    assert second.resolution.requested == "measure" and second.resolution.method == "measured"
     assert set(calls) == {"ids", "order", "tools", "compile"}
     assert not session.is_open and session._prepared is None
 
@@ -1137,7 +1135,7 @@ public class CalcTest {
         assert first.identity.observation.execution.kind == "container"
         assert first.identity.observation.target.sha256 == hashlib.sha256(target.read_bytes()).hexdigest()
         assert first.identity.observation.target.path == target.name
-        assert second.resolution.method == "measured" and not session.is_open
+        assert not session.is_open
         return
     if operation == "benchmark":
         env = java_adapter.tool_environment(selected, dict(adapter.context.environment), executor=container_executor)

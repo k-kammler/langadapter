@@ -432,12 +432,7 @@ def _record(node: Any) -> Record:
         description=node.findtext("description", ""),
         killers=_names(killers),
         succeeding=_names(node.findtext("succeedingTests")),
-        tests_run=int(node.get("numberOfTestsRun", "0")),
-        killers_complete=node.get(_INCOMPLETE) != "true")
-
-
-#: The merged report's mark of a kill that names only its first killer.
-_INCOMPLETE = "killersIncomplete"
+        tests_run=int(node.get("numberOfTestsRun", "0")))
 
 
 def read(xml: Path) -> List[Record]:
@@ -448,7 +443,8 @@ def read(xml: Path) -> List[Record]:
 
 def _merge_every(first: Path, every: Optional[Path], out: Path) -> None:
     """Write ``first``'s report with ``every``'s killers to ``out``
-    (``with_every_killer``). Without ``every`` each kill is incomplete."""
+    (``with_every_killer``). Without ``every`` each kill keeps its first
+    killer."""
     tree = ET.parse(first)
     merged = {r.engine_id: r for r in with_every_killer(
         [_record(n) for n in tree.getroot().iter("mutation")],
@@ -456,7 +452,6 @@ def _merge_every(first: Path, every: Optional[Path], out: Path) -> None:
     for node in tree.getroot().iter("mutation"):
         record = merged[_record(node).engine_id]
         if not record.killers_complete:
-            node.set(_INCOMPLETE, "true")
             continue
         for name in ("killingTest", "killingTests", "succeedingTests"):
             for child in node.findall(name):

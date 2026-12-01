@@ -383,8 +383,6 @@ def test_a_hang_after_a_kill_keeps_the_kill_and_its_killer(java_project, jdks, m
     assert negated["first"].status == negated["all"].status == "killed"
     assert negated["all"].killers == ("demo.LoopBothTest#counts()",) == (
         negated["first"].killers)
-    assert negated["all"].row["killers_incomplete"] is True
-    assert "killers_incomplete" not in negated["first"].row
     assert ([m.status for m in runs["first"].mutants]
             == [m.status for m in runs["all"].mutants])
 
@@ -453,7 +451,6 @@ def test_group_measure_preserves_native_survivors(java_project, jdks, maven, gra
     assert measured.identity == flat.identity
     assert _verdicts(measured) == _verdicts(flat)
     assert len(measured.survivors()) == 2
-    assert measured.resolution.requested == "measure" and measured.resolution.method == "measured"
 
 
 @pytest.mark.mutation_tool

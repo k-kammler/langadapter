@@ -134,3 +134,26 @@ def test_a_timed_out_programs_running_test_keeps_its_lines_and_stderr_apart():
     [test] = run.tests
     assert (test.name, test.outcome) == ("a.b", "timed_out")
     assert test.output == "[ RUN      ] a.b\npartial\nerr\n"
+
+
+@pytest.mark.parametrize("system, argv, env", [
+    ("linux", ["stdbuf", "-oL", "p"], {"A": "1"}),
+    ("macos", ["p"], {"A": "1", "_STDBUF_O": "L"}),
+])
+def test_a_whole_program_starts_line_buffered_by_stdbuf_on_linux_and_its_variable_on_macos(
+        monkeypatch, system, argv, env):
+    """On Linux a whole program starts under stdbuf -oL. On macOS it starts
+    without stdbuf, with _STDBUF_O=L for the adapter's object it holds."""
+    import subprocess
+
+    from langadapter.c import _toolchain, _utest
+
+    monkeypatch.setattr(_toolchain, "system", lambda: system)
+    started = []
+
+    def run(command, **options):
+        started.append((command, options["env"]))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    _utest.run_program(Path("p"), run, cwd=".", env={"A": "1"}, timeout_s=1)
+    assert started == [([*_utest.ONE_STREAM, *argv], env)]

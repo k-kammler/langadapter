@@ -54,16 +54,11 @@ def test_a_run_records_its_native_measurement(mutation_request):
     session = Session()
     run = session.run(mutation_request)
     assert session.run_calls == [mutation_request]
-    assert (run.resolution.requested, run.resolution.method, run.resolution.reason) == (
-        "measure", "measured", "native measurement requested")
-    assert session.result.resolution is None
     assert session.workers_requested == session.workers_started == 2
     assert session.is_open
     session.close()
     assert not session.is_open
-    assert run.to_kill_matrix()["resolution"] == {
-        "requested": "measure", "method": "measured", "prior_identity": None,
-        "conditions": [], "reason": "native measurement requested"}
+    assert "resolution" not in run.to_kill_matrix()
 
 
 def test_a_failed_native_run_keeps_its_outcome(mutation_request):
@@ -72,7 +67,6 @@ def test_a_failed_native_run_keeps_its_outcome(mutation_request):
     assert run.outcome is Outcome.MISSING_SETUP
     assert run.score() is None
     assert run.summary == {}
-    assert run.resolution.method == "measured"
 
 
 def test_results_snapshot_nested_data_and_survive_close(mutation_request):
@@ -108,7 +102,6 @@ def test_closed_session_does_not_validate_probe_or_stage(mutation_request, monke
     assert run.outcome is Outcome.INFRASTRUCTURE_FAILURE
     assert run.failure == "session"
     assert run.score() is None
-    assert run.resolution.requested == "measure"
     assert not session.run_calls
     assert session.close_calls == 1
     with pytest.raises(InvalidRequest, match="closed"):
@@ -161,7 +154,6 @@ def test_failed_open_status_never_invokes_native_run(mutation_request):
         run = session.run(mutation_request)
         assert run.outcome is Outcome.MISSING_SETUP
         assert run.reason == "engine unavailable"
-        assert run.resolution.method == "measured"
 
 
 @pytest.mark.parametrize("error", [RuntimeError("worker failed"), KeyboardInterrupt(), SystemExit(3)])
@@ -224,7 +216,7 @@ def test_overlap_is_refused_before_touching_engine_and_run_can_finish(mutation_r
             assert session.close_calls == 0
         finally:
             release.set()
-        assert future.result().resolution.method == "measured"
+        future.result()
     assert len(session.run_calls) == 1
     session.close()
 

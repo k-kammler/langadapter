@@ -377,11 +377,6 @@ class JavaSources(LangAdapter):
         return tuple(sorted(_top_member_names(first)
                             & _top_member_names(second)))
 
-    def stage_pool(self, members: Any, *, setup: Any = ()) -> Any:
-        """Several suites' files as one ``StagedPool``, types named for their suite."""
-        from langadapter.java.source_analysis import _stage_pool
-        return _stage_pool(members, setup)
-
     def is_test_file(self, path: Any) -> bool:
         """Whether ``path`` is named as JUnit and the build tools name test
         files: a .java file ending in Test, Tests, TestCase or IT."""

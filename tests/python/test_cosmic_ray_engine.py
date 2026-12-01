@@ -1822,7 +1822,7 @@ def _origin_engine(tmp_path):
     ex = _FakeContainerExecutor(fake_launcher)
     engine = _container_engine({"engine": "cosmic_ray",
                                 "cosmic_ray_catalogue_cache_dir": "",
-                                "_timeout_journal": True, "_journal_plugin": True}, wz, ex)
+                                "_timeout_journal": True}, wz, ex)
     (wz / "tests").mkdir()
     return engine, ex, wz
 
@@ -1858,11 +1858,12 @@ def test_container_run_checks_where_the_tests_import_the_target_first(tmp_path) 
     assert env["LANGADAPTER_IMPORT_ORIGIN_RECORD"].startswith(inside + "/")
     assert [entry.rsplit("/", 1)[-1] for entry in env["PYTHONPATH"].split(":")][:2] == [
         "origin_plugin", "journal_plugin"]
-    # The wrapper names the target, so the check run restores the module
-    # before each test, as the launcher's runs do.
+    # The wrapper sets the source root as the launcher's runs have it, and
+    # names no module for a restore.
     wrapper = (wz / "cr" / "_cr_fdlimit_run.sh").read_text(encoding="utf-8")
-    assert ("export LANGADAPTER_MUTATION_TARGET=pkg/mod.py LANGADAPTER_MUTATION_SOURCE_ROOT="
+    assert ('export LANGADAPTER_MUTATION_SOURCE_ROOT='
             '"${LANGADAPTER_MUTATION_SOURCE_ROOT:-$PWD}"\n') in wrapper
+    assert "MUTATION_TARGET" not in wrapper
 
 
 def test_container_run_of_a_module_from_another_tree_is_refused_before_the_launcher(
@@ -2509,7 +2510,8 @@ def test_a_refused_container_session_fails_the_run(tmp_path) -> None:
 def test_a_test_run_gets_a_bounded_open_file_limit() -> None:
     """Each mutant's test run gets a soft open-file limit of 65536, bounded
     by the hard limit, or keeps a higher one: a huge soft limit slows every
-    spawn that closes descriptors."""
+    spawn that closes descriptors. On macOS kern.maxfilesperproc bounds it
+    too."""
     try:
         import resource
         unlimited = resource.RLIM_INFINITY
@@ -2521,6 +2523,9 @@ def test_a_test_run_gets_a_bounded_open_file_limit() -> None:
     assert limit(1024, unlimited) == 65536
     assert limit(100000, 1048576) == 100000
     assert limit(unlimited, unlimited) == unlimited
+    # On macOS the limit asked for is bounded by kern.maxfilesperproc.
+    assert limit(256, unlimited, 49152) == 49152
+    assert limit(256, 4096, 49152) == 4096
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the shell wrapper runs on POSIX hosts")

@@ -1110,7 +1110,7 @@ class PythonAdapter(PythonSources):
         return collect_suite(self, request)
 
     def run_as_delivered(self, request: Any, *, sources: Any = None) -> Any:
-        """Run each test file alone, without the measurement instrument, for a
+        """Run each test file alone, with the setup file of its directory, for a
         ``SuiteRunRequest`` with ``session_seed``. ``sources`` may replace a
         listed test file's text without overwriting it. The ``SuiteRun``'s test
         IDs refer to the input suite."""
@@ -1130,6 +1130,14 @@ class PythonAdapter(PythonSources):
         (``Benchmark``). An invalid request raises ``InvalidRequest``."""
         from langadapter.python._runs import benchmark
         return benchmark(self, request)
+
+    def excluded_items(self, request: Any) -> Any:
+        """The target's excluded lines and branches, and with Cosmic Ray the
+        excluded mutants of each catalogue (``langadapter.ExcludedItems``),
+        found with the project's interpreter, coverage.py and Cosmic Ray
+        without running a test."""
+        from langadapter.python._exclusions import excluded_items
+        return excluded_items(self, request)
 
     def profile_suite(self, request: Any) -> Any:
         """A suite profile (``langadapter.runs.SuiteProfileRequest``): the

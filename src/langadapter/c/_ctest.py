@@ -37,6 +37,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from langadapter.c._build import BUILD_DIR, RECORD
 from langadapter.c._recorder import holders_of, read_record
 from langadapter.c._utest import TestRun, last_lines, outputs, signal_name
+from langadapter._execution_scope import reraise_unresolved
 from langadapter.execution import _as_text
 from langadapter.outcomes import Outcome
 
@@ -80,6 +81,7 @@ def list_suite(build, tests_dir: Path, run, timeout_s: float) -> "Path | Tuple[O
     except OSError as exc:
         return Outcome.MISSING_SETUP, f"ctest could not list the project's tests: {exc}"
     except subprocess.TimeoutExpired as exc:
+        reraise_unresolved(exc)
         return Outcome.TIMED_OUT, f"ctest could not list the project's tests: {exc}"
     if done.returncode != 0 or not (done.stdout or "").strip():
         text = ((done.stdout or "") + (done.stderr or "")).strip()
@@ -225,6 +227,7 @@ def run_one(program: Path, name: str, run, *, cwd: str, env, timeout_s: float) -
         done = run(argv, cwd=spec["cwd"], env=environment, timeout=limit,
                    whole=judged_by_output(spec))
     except subprocess.TimeoutExpired as expired:
+        reraise_unresolved(expired)
         output = outputs(_as_text(expired.stdout), _as_text(expired.stderr))[1]
         if own is not None and own <= timeout_s:
             return TestRun(name, "failed", None, f"ctest's TIMEOUT of {spec['timeout']} s ended it",

@@ -180,7 +180,7 @@ def test_static_discovery_never_runs_probes(tmp_path, monkeypatch, language):
         report.operation("sources.metric")
 
 
-def test_an_explicit_probe_keeps_the_adapters_report_and_labels_no_resolution_as_granularity(tmp_path):
+def test_an_explicit_probe_keeps_the_adapters_report(tmp_path):
     adapter = PartialAdapter(lb.ProjectContext(str(tmp_path), lb.Interpreter(path=sys.executable)))
     calls = []
     report = lb.CapabilityReport("partial-fixture", sys.executable, lb.Outcome.COMPLETED,
@@ -190,7 +190,6 @@ def test_an_explicit_probe_keeps_the_adapters_report_and_labels_no_resolution_as
     assert calls == ["probe"]
     assert result.runtime == report.runtime
     assert result.operations
-    assert all("measured_fallback" not in item.evidence_granularity for item in result.operations)
     assert result.operation("tests.run_suite").readiness is lb.Availability.UNSUPPORTED
     with pytest.raises(KeyError):
         result.capability("unknown")

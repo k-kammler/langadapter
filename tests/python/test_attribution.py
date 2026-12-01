@@ -21,10 +21,10 @@ def _test(file, qualname, params=None):
 @pytest.mark.parametrize(
     ("killing", "test_id"),
     [
-        (_test("test_seed_003.py", "test_same"), "test_candidate.test_same"),
-        (_test("pool/test_seed_003.py", "test_same", "a::b"), "pkg.test_candidate.test_same"),
-        (_test("pool/test_seed_003.py", "TestCase.test_same", "2"),
-         "test_candidate.TestCase.test_same"),
+        (_test("test_seed_003.py", "test_same"), "test_seed_003.test_same"),
+        (_test("suite/test_seed_003.py", "test_same", "a::b"), "test_seed_003.test_same"),
+        (_test("suite/test_seed_003.py", "TestCase.test_same", "2"),
+         "test_seed_003.TestCase.test_same"),
     ],
 )
 def test_matches_only_within_the_owning_suite(python, killing, test_id):
@@ -39,6 +39,15 @@ def test_matches_only_within_the_owning_suite(python, killing, test_id):
     assert ids == {0: {test_id}, 1: {test_id}}
 
 
+def test_a_kill_goes_to_no_test_of_another_module(python):
+    """A killing test whose file names another module than the suite's test
+    ids gets none of them, even one of its qualified name."""
+    matrix = {"mutants": [{"id": "m", "status": "killed", "killers": ["k"],
+                           "killing_tests": [_test("test_seed_003.py", "test_same")]}]}
+    assert python.pool_kills(matrix, {"test_seed_003.py": 1},
+                             {1: {"test_candidate.test_same"}}) == {}
+
+
 def test_keeps_all_killing_tests_and_deduplicates(python):
     matrix = {"mutants": [
         {"id": "m", "killers": ["k1", "k2", "k3"], "killing_tests": [
@@ -48,10 +57,10 @@ def test_keeps_all_killing_tests_and_deduplicates(python):
     ]}
     assert python.pool_kills(
         matrix, {"test_seed_001.py": 0, "test_seed_002.py": 1},
-        {0: {"test_candidate.test_a"}, 1: {"test_candidate.test_b"}},
+        {0: {"test_seed_001.test_a"}, 1: {"test_seed_002.test_b"}},
     ) == {
-        0: {"test_candidate.test_a": {"K:m", "K:n"}},
-        1: {"test_candidate.test_b": {"K:m"}},
+        0: {"test_seed_001.test_a": {"K:m", "K:n"}},
+        1: {"test_seed_002.test_b": {"K:m"}},
     }
 
 

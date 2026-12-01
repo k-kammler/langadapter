@@ -740,8 +740,8 @@ mutation_evidence_granularity = ("aggregate", "per_mutant", "per_test")
 Attribute stored kills
 
 - Kind: hook
-- What: Turn a stored kill matrix's named killers into each test's kill tokens, and a pool's kills into the tokens of its suites' tests.
-- It makes possible: reductions and pools that keep every kill
+- What: Turn a stored kill matrix's named killers into each test's kill tokens, and the kills of several suites into the tokens of each suite's tests.
+- It makes possible: reductions that keep every kill
 - Default: the killing tests each row records (Mutant.killing_tests)
 - Test it: A killer that names one test gives that test its mutant's token.
 - Methods to write: `kill_tokens` and `pool_kills`
@@ -946,11 +946,11 @@ Merge test files
 - Kind: hook
 - What: Fold one test file into another and resolve the names both declare. `resolve_collisions` returns a `SourceObservation`, completed with a `CollisionResolution` and its parser, or with `infrastructure_failure`, `timeout` or `missing_setup` and a reason.
 - It makes possible: one suite from several
-- Operations built on it: sources.merge_sources, sources.resolve_collisions, sources.merge_collisions, sources.normalize_bindings, sources.normalize_shadowed, sources.stage_pool
+- Operations built on it: sources.merge_sources, sources.resolve_collisions, sources.merge_collisions, sources.normalize_bindings, sources.normalize_shadowed
 - Default: no merging
 - Test it: Two example test files fold into one whose tests all run.
 - Methods to write: `merge_sources`
-- The check counts these names as the hook's: `merge_sources`, `resolve_collisions`, [`collision_resolution`](https://k-kammler.github.io/langadapter/reference/core/#langadapter.LangAdapter.collision_resolution), [`collision_dependents`](https://k-kammler.github.io/langadapter/reference/core/#langadapter.LangAdapter.collision_dependents), `merge_collisions`, `normalize_bindings`, `normalize_shadowed` and `stage_pool`
+- The check counts these names as the hook's: `merge_sources`, `resolve_collisions`, [`collision_resolution`](https://k-kammler.github.io/langadapter/reference/core/#langadapter.LangAdapter.collision_resolution), [`collision_dependents`](https://k-kammler.github.io/langadapter/reference/core/#langadapter.LangAdapter.collision_dependents), `merge_collisions`, `normalize_bindings` and `normalize_shadowed`
 - Guide: [Merge test files](../extending/add-a-language.md#merge-test-files)
 
 Write:
@@ -1395,5 +1395,33 @@ Write:
 
 ```python
 def profile_suite(self, request):
+    ...
+```
+
+## List excluded items
+
+Name in a profile: `excluded items`
+
+It makes possible: the lines, branches and mutants of a target that no execution reaches, or that compile to the original, each with the rule that excludes it
+
+Useful for: coverage and mutation values over the items a suite can reach
+
+### `excluded_items`
+
+List excluded items
+
+- Kind: hook
+- What: List a target's lines, branches and mutants that no execution reaches or that compile to the original, each with the rule that excludes it and its certainty, without running a test.
+- It makes possible: values over the items a suite can reach
+- Operations built on it: tests.excluded_items
+- Default: no listing of excluded items
+- Test it: A statement after a return in the example's source is listed as excluded.
+- Methods to write: `excluded_items`
+- Guide: [List excluded items](../extending/add-a-language.md#excluded-items)
+
+Write:
+
+```python
+def excluded_items(self, request):
     ...
 ```

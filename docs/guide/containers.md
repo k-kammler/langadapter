@@ -4,10 +4,11 @@ A Python or Java project can run inside a Linux container that you start
 and run yourself. The library never creates, stops or removes the
 container. C projects run locally only: the C adapter's operations run
 nowhere but on the computer itself ([C projects](c.md)). Container execution
-was tested for Python projects in Linux Docker containers, from Ubuntu 24.04
-under WSL and not from Windows itself. Java projects in containers are not
-tested. [Tested environments](../reference/tested-environments.md#containers)
-gives the details.
+was tested for Python projects in Linux Docker containers and Apptainer
+instances, from Ubuntu 24.04 under WSL and not from Windows itself. Java
+projects in containers are not tested.
+[Tested environments](../reference/tested-environments.md#containers) gives
+the details.
 
 ## What running in a container needs
 

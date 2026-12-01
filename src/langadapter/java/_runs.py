@@ -595,7 +595,7 @@ def per_test_evidence(adapter: Any, request: PerTestEvidenceRequest) -> PerTestE
                     jdk.tool("java"),
                     [compiled.classes, *tools.jars, *project.run_classpath(),
                      str(helper_dir)],
-                    list(classes), scratch / f"reports-{pass_index}",
+                    list(classes), scratch / f"reports-{pass_index}", platform=tools.platform,
                     jvm_args=[f"-javaagent:{agent}=includes="
                               f"{_jacoco.includes(target_classes)},output=none",
                               f"-D{PROPERTY}={data}",

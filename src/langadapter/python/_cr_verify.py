@@ -347,8 +347,8 @@ class _Verification:
              output, diff, module_path, occurrence, column) in rows:
             killers = _killers(output) if output else ()
             # A filter-excluded operator is no measured mutant, so it stays
-            # out of the matrix and cannot inflate a derived score. A timeout
-            # keeps its own status (``killed_under`` treats it by line).
+            # out of the matrix and cannot inflate an operator subset's score.
+            # A timeout keeps its own status.
             classification = classify_outcome(
                 test_outcome, worker_outcome, output, killers)
             st = classification.status
@@ -403,7 +403,7 @@ class _Verification:
                            line_no, column, diff),
                 test_outcome, worker_outcome, classification)
         # Each timeout pairs with its block of the per-test journals (written
-        # by the instrument or the journal plugin, beside the baseline
+        # by the journal plugin, beside the baseline
         # module). A run that reported a failing test before the clock fired
         # becomes an attributed kill, a hang names the hanging test, and a
         # cumulative timeout stays unattributed. Both count as detected, so

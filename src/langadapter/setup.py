@@ -316,7 +316,6 @@ class ProjectSetupReport:
                                 "execution_backed": item.execution_backed,
                                 "execution_kinds": [_safe(value, secrets) for value in item.execution_kinds],
                                 "evidence_granularity": [_safe(value, secrets) for value in item.evidence_granularity],
-                                "resolution_methods": [_safe(value, secrets) for value in item.resolution_methods],
                                 "action": _safe(item.action, secrets),
                                 "tried_by": item.tried_by} for item in self.operations],
                 "diagnostic_paths": [_safe(value, secrets) for value in self.diagnostic_paths]}

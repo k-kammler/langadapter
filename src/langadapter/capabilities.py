@@ -37,7 +37,7 @@ SOURCE_READS = (
     "function_fingerprints", "imports", "import_path_candidates",
     "duplicate_test_names", "merge_collisions", "is_test_file", "validate_source",
     "target_identity", "resolve_collisions", "analyze_validity", "screen_source",
-    "normalize_bindings", "stage_pool", "import_statement", "code_smells",
+    "normalize_bindings", "import_statement", "code_smells",
     "project_source_files", "call_statistics",
 )
 #: The source operations that return an edited source (``adapter.sources``).
@@ -46,9 +46,10 @@ SOURCE_EDITS = (
     "prune_unresolvable_imports", "prune_collection_breakers", "strip_module_level_skips",
     "finalize_source",
 )
-#: The operations that run a suite (``adapter.tests``).
+#: The test operations (``adapter.tests``): those that run a suite, and the
+#: listing of excluded items, which runs the project's tools but no test.
 TEST_OPERATIONS = ("run_suite", "collect_suite", "run_as_delivered", "benchmark", "benchmark_warmed",
-                   "per_test_evidence", "profile_suite")
+                   "per_test_evidence", "profile_suite", "excluded_items")
 #: The mutation operations (``adapter.mutations``).
 MUTATION_OPERATIONS = ("engines", "operators", "open_session", "run", "per_suite")
 #: Every operation's name as an operation report and a setup request name
@@ -115,10 +116,10 @@ class Capability:
 class OperationCapability:
     """Static implementation support, separate from probed readiness (None:
     unprobed, not unsupported). A probed setup can make an implemented operation
-    unsupported. Resolution says how evidence is obtained, granularity what it
-    holds. ``action`` is the next step for an operation not ready, None where
-    nobody can act or ``reason`` names the remedy. ``tried_by`` names what first
-    tries a supported, untried operation: ``"verification"`` or ``"run"``."""
+    unsupported. Granularity says what its evidence holds. ``action`` is the
+    next step for an operation not ready, None where nobody can act or
+    ``reason`` names the remedy. ``tried_by`` names what first tries a
+    supported, untried operation: ``"verification"`` or ``"run"``."""
 
     name: str
     supported: bool
@@ -127,7 +128,6 @@ class OperationCapability:
     execution_backed: bool = False
     execution_kinds: Tuple[str, ...] = ()
     evidence_granularity: Tuple[str, ...] = ()
-    resolution_methods: Tuple[str, ...] = ()
     action: Optional[str] = None
     tried_by: Optional[str] = None
 
@@ -147,7 +147,7 @@ class OperationCapability:
             if self.readiness not in (None, Availability.UNSUPPORTED):
                 raise InvalidRequest("readiness", "unsupported operations cannot be ready or missing setup")
             object.__setattr__(self, "readiness", Availability.UNSUPPORTED)
-        for name in ("execution_kinds", "evidence_granularity", "resolution_methods"):
+        for name in ("execution_kinds", "evidence_granularity"):
             values = getattr(self, name)
             if isinstance(values, (str, bytes)):
                 raise InvalidRequest(name, "must be a sequence of distinct non-empty names")

@@ -23,7 +23,7 @@ def inputs(tmp_path):
     identity = WarmedBenchmarkIdentity(
         suite=(), project_inputs=(), toolchain=ToolchainIdentity("java", "fixture"),
         execution=ExecutionIdentity("local"), build_tool="fixture", build_version=None,
-        engine_version=None, jvm_args=(), runner_options=(), mode="warmed_jvm",
+        engine_version=None, runtime_args=(), runner_options=(), mode="warmed_jvm",
         timing_boundary="junit_launcher_execute", state_policy="native_lifecycle",
         forks=2, warmup_runs=1, runs=2, iteration_timeout_s=2, total_timeout_s=60,
         startup_timeout_s=30, requested_cpus=None, serialize=True)

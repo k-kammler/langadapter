@@ -352,3 +352,19 @@ def test_the_command_page_is_the_command_line_with_every_option():
     # Markdown shows the help texts as written: no emphasis, no tag.
     assert ("such as \\*\\_test.lua, with one \\* for the source file's stem. It gives the "
             "adapter's test\\_file\\_name (default test\\_\\*&lt;file extension>).") in page
+
+
+def test_the_pages_take_the_mac_releases_from_the_recipes_list():
+    """The pages that name the macOS releases of the toolchain recipe's Mac
+    parts render them from the recipe's list, the only place that names
+    them."""
+    from langadapter.toolchains import _MAC_RELEASES
+
+    for page in guide_pages.MAC_PAGES:
+        text = page.read_text(encoding="utf-8")
+        assert "<!-- mac-releases -->" in text, page.name
+        assert guide_pages.render_mac_releases(text, _MAC_RELEASES) == text, (
+            f"{page.name} differs from the recipe's list: run python tools/guide_pages.py")
+    region = "a part on <!-- mac-releases -->macOS 26<!-- /mac-releases -->."
+    assert guide_pages.render_mac_releases(region, ("macos-26", "macos-27", "macos-28")) == (
+        "a part on <!-- mac-releases -->macOS 26, 27 and 28<!-- /mac-releases -->.")

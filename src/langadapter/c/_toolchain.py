@@ -10,12 +10,20 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional
 
+#: The systems the C adapter runs on, as ``system`` names them.
+SYSTEMS = ("linux", "macos")
+#: What the clang refusal adds on macOS, where cc and gcc are Apple's clang.
+_MACOS_CLANG = (". On macOS cc and gcc are Apple's clang, so set CC or c_compiler to "
+                "Homebrew's gcc-N")
 #: A version in a tool's line, such as 13.3.0.
 _VERSION = re.compile(r"\d+\.\d+(?:\.\d+)?")
+#: The problem when ``find_compiler`` finds no compiler.
+NO_COMPILER = "no C compiler was found (set c_compiler or CC, or put gcc on PATH)"
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,15 @@ class ToolchainProblem:
     """Why no toolchain is usable, in words."""
 
     reason: str
+
+
+def system() -> str:
+    """The system the C adapter runs on: ``linux``, ``macos`` for darwin, or
+    ``sys.platform`` elsewhere. Each branch of the adapter by system reads
+    it here."""
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return "macos" if sys.platform == "darwin" else sys.platform
 
 
 def which(name: str, environment: Mapping[str, str]) -> Optional[str]:
@@ -86,8 +103,7 @@ def probe(compiler: Optional[str], run) -> "Toolchain | ToolchainProblem":
     """The toolchain of ``compiler``, its versions read with ``run(argv)``
     (which returns a completed process), or the problem."""
     if not compiler:
-        return ToolchainProblem("no C compiler was found (set c_compiler or CC, "
-                                "or put gcc on PATH)")
+        return ToolchainProblem(NO_COMPILER)
     described = run([compiler, "--version"])
     line = first_line(described)
     if described.returncode != 0 or not line:
@@ -95,7 +111,8 @@ def probe(compiler: Optional[str], run) -> "Toolchain | ToolchainProblem":
                                 f"(exit {described.returncode})")
     if "clang" in line.lower():
         return ToolchainProblem(f"the compiler {compiler} is clang ({line}); this version "
-                                "of the C adapter supports GCC with gcov only")
+                                "of the C adapter supports GCC with gcov only"
+                                + (_MACOS_CLANG if system() == "macos" else ""))
     full = run([compiler, "-dumpfullversion"])
     version = (full.stdout or "").strip()
     if full.returncode != 0 or not version:

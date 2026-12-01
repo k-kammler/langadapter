@@ -45,9 +45,9 @@ import langadapter as la
 from langadapter.adapter import ProjectResolution, ProjectSetting, RuntimeChoice, SetupQuestion
 from langadapter.capabilities import CAPABILITIES
 from langadapter.errors import InvalidRequest
-from langadapter import _process_tree
+from langadapter import _owned_directory, _process_tree
 from langadapter._words import listed
-from langadapter._execution_scope import operation
+from langadapter._execution_scope import operation, reraise_unresolved
 from langadapter.execution import (LocalExecutor, _as_text, executor_for, execution_identity,
                                    work_dir_tempdir)
 from langadapter.mutation import MutationSession, OperatorCatalogue, _require_engine
@@ -65,7 +65,7 @@ from langadapter.versions import Version
 
 from langadapter.c import (
     _build, _ctest, _extension, _extension_policy, _gcov, _merge, _mull, _programs,
-    _pool, _repair, _structure, _syntax, _timing, _toolchain, _utest, _validity,
+    _repair, _structure, _syntax, _timing, _toolchain, _utest, _validity,
 )
 from langadapter.c._mutation import CMutationSession
 
@@ -86,11 +86,33 @@ _SETTING_VARIABLES = (("c_tests", "LANGADAPTER_C_TESTS"),
 #: What c_address_space_limit takes, as a setup says when a value is no size.
 _ADDRESS_SPACE_FORMAT = ("The value must be a number of bytes, with K, M or G for powers "
                          "of 1024, such as 2G.")
-#: Why nothing runs on a system other than Linux.
-def _linux_only() -> str:
+#: Why nothing runs on a system other than Linux and macOS.
+def _other_system() -> str:
     """Why the C adapter runs nothing on this system, naming WSL on Windows."""
-    return ("the C adapter runs on Linux only in this version"
+    return ("the C adapter runs on Linux and macOS in this version"
             + (", on Windows in WSL" if sys.platform == "win32" else ""))
+
+
+#: Why c_address_space_limit is refused on macOS.
+_LIMIT_ON_LINUX = "c_address_space_limit applies on Linux only in this version"
+
+
+def _dyld_refusal(environment) -> str:
+    """Why a C run on macOS starts no test process: the ``DYLD_`` variables
+    its test processes would get, each with where it came from, or "".
+    macOS removes them when /bin/sh starts, where a suite run starts its
+    programs, and a measurement starts them directly."""
+    own = sorted(name for name in environment if name.startswith("DYLD_"))
+    inherited = (sorted(name for name in os.environ if name.startswith("DYLD_")
+                        and name not in own) if environment.inherit else [])
+    named = ([f"{name} from the context's variables, which c_test_environment sets"
+              for name in own]
+             + [f"{name} from this process's environment" for name in inherited])
+    if not named:
+        return ""
+    return ("on macOS the C adapter's test processes take no DYLD_ variable, since macOS "
+            "removes them where a suite run starts its programs through /bin/sh and a "
+            "measurement starts them directly: " + ", ".join(named))
 
 
 #: The modules of LangAdapter's extra for C (``langadapter[c]``), each with
@@ -116,8 +138,7 @@ _PYTHON_SOURCE_HOOKS = ("merge_sources", "salvage_syntax", "strip_module_level_s
                         "finalize_source", "setup_files", "shared_setup_files", "delivered_case",
                         "prune_tests", "duplicate_test_names", "test_metrics",
                         "function_fingerprints", "check_structure", "skeleton", "same_skeleton",
-                        "imports", "stage_pool",
-                        "order_dependent_mock_warnings", "normalize_shadowed",
+                        "imports", "order_dependent_mock_warnings", "normalize_shadowed",
                         "normalize_bindings", "resolve_collisions", "salvage_report",
                         "skip_removal", "collision_dependents", "collision_resolution")
 #: Python's source operations that load the test file: they run with the
@@ -126,8 +147,6 @@ _PYTHON_SOURCE_HOOKS = ("merge_sources", "salvage_syntax", "strip_module_level_s
 _PYTHON_LOADING_HOOKS = ("prune_collection_breakers", "prune_unresolvable_imports")
 #: The kinds of a project's tests (``c_tests``).
 _TEST_KINDS = ("c", "python", "programs", "ctest")
-#: Why ctest's tests are not staged as one pool (``stage_pool``).
-_CTEST_NO_POOL = "ctest's tests are its CMake project's, which does not pool"
 #: How long the project's own build may run, once per adapter.
 _BUILD_TIMEOUT_S = 1800.0
 #: How long one compile of a test file or of the target may run.
@@ -348,8 +367,9 @@ class CAdapter(la.LangAdapter):
                        "NAME=value words such as CK_FORK=no.", "text",
                        check="NAME=value words"),
         ProjectSetting("c_address_space_limit", "The most address space each test process "
-                       "may reserve (RLIMIT_AS, set with prlimit), such as 2G or a number "
-                       "of bytes. Empty: no limit.", "text", check="a size such as 2G"),
+                       "may reserve on Linux (RLIMIT_AS, set with prlimit), such as 2G or a "
+                       "number of bytes. Empty: no limit.", "text",
+                       check="a size such as 2G"),
         # Python's own, which choose the Python that runs Python tests
         # (``discover_runtime``), but python_test_environment:
         # c_test_environment gives those tests' processes their variables.
@@ -634,8 +654,8 @@ class CAdapter(la.LangAdapter):
     def _toolchain(self):
         """The context's toolchain, probed once, or the problem."""
         with self._lock:
-            if self._toolchain_found is None and not sys.platform.startswith("linux"):
-                self._toolchain_found = _toolchain.ToolchainProblem(_linux_only())
+            if self._toolchain_found is None and _toolchain.system() not in _toolchain.SYSTEMS:
+                self._toolchain_found = _toolchain.ToolchainProblem(_other_system())
             elif self._toolchain_found is None:
                 if self._extension_mode:
                     compiler = _toolchain.find_compiler(self._setting("c_compiler"),
@@ -660,33 +680,45 @@ class CAdapter(la.LangAdapter):
             return self._mull_found
 
     def execution_setup_issue(self) -> str:
-        """A system other than Linux, a module of LangAdapter's extra for C
-        that is not installed, a ``c_address_space_limit`` that does not
-        parse or finds no prlimit on PATH, or utest.h tests without stdbuf on
-        PATH, which a suite run and a run as delivered start each test
-        program under, or ""."""
-        if not sys.platform.startswith("linux"):
-            return _linux_only()
+        """A system other than Linux and macOS, a module of LangAdapter's extra for C
+        that is not installed, on macOS what ``_macos_issue`` names, a
+        ``c_address_space_limit`` that does not
+        parse or finds no prlimit on PATH, or utest.h tests off macOS without
+        stdbuf on PATH, which a suite run and a run as delivered start each
+        test program under, or ""."""
+        if _toolchain.system() not in _toolchain.SYSTEMS:
+            return _other_system()
         missing = [name for module, name in _EXTRA_MODULES.items()
                    if importlib.util.find_spec(module) is None]
         if missing:
             return ("the C adapter needs LangAdapter's extra for C, which installs "
                     f"{', '.join(missing)}: pip install \"langadapter[c]\"")
+        macos = self._macos_issue() if _toolchain.system() == "macos" else ""
+        if macos:
+            return macos
         limit = self._setting("c_address_space_limit")
         if limit and _address_space_bytes(limit) is None:
             return f"c_address_space_limit {limit!r}: {_ADDRESS_SPACE_FORMAT}"
         if limit and _toolchain.which("prlimit", self._environment()) is None:
             return "c_address_space_limit needs prlimit (util-linux) on PATH"
-        if (self._test_kind == "c"
+        if (self._test_kind == "c" and _toolchain.system() != "macos"
                 and _toolchain.which(_utest.LINE_BUFFERED[0], self._environment()) is None):
             return ("a suite run or a run as delivered of C tests needs stdbuf (coreutils) on "
                     "PATH, which keeps their output line-buffered")
         return ""
 
+    def _macos_issue(self) -> str:
+        """On macOS, why the adapter runs nothing: a ``c_address_space_limit``,
+        since what RLIMIT_AS counts there is not established, or a ``DYLD_``
+        variable of the test processes (``_dyld_refusal``), or ""."""
+        if self._setting("c_address_space_limit"):
+            return _LIMIT_ON_LINUX
+        return _dyld_refusal(self.context.environment)
+
     def inspect_project(self, request):
         """The compiler and its gcov, started for their versions, and the
         extra's modules, stdbuf, prlimit and Mull found (``_setup``). Off Linux
-        the system's refusal."""
+        and macOS the system's refusal."""
         from langadapter.c._setup import assess
         return assess(self, request, "inspection")
 
@@ -697,10 +729,20 @@ class CAdapter(la.LangAdapter):
         return assess(self, request, "verification")
 
     def _runtime_missing(self) -> bool:
-        """Whether the context names no compiler, read only on Linux: on another
-        system the refusal of the system (``execution_setup_issue``) comes
-        first in every report, not the missing runtime."""
-        return sys.platform.startswith("linux") and super()._runtime_missing()
+        """Whether the context names no compiler, read only on Linux and macOS:
+        on another system the refusal of the system (``execution_setup_issue``)
+        comes first in every report, not the missing runtime."""
+        return _toolchain.system() in _toolchain.SYSTEMS and super()._runtime_missing()
+
+    def _runtime_missing_reason(self) -> str:
+        """The setup check's reason when no compiler is in reach of the
+        context, found without starting a process. A context that leaves out
+        the compiler in reach, and one for Python tests of an extension
+        without their Python, give the base reason."""
+        if self._extension_mode or _toolchain.find_compiler(self._setting("c_compiler"),
+                                                            self._environment()):
+            return super()._runtime_missing_reason()
+        return _toolchain.NO_COMPILER
 
     def _address_space_limit(self) -> Optional[int]:
         """The bytes of address space each test process may reserve, or None
@@ -763,10 +805,15 @@ class CAdapter(la.LangAdapter):
     # The build.
 
     def _build_dir(self) -> Path:
-        """This adapter's build directory, made once and removed with it."""
+        """This adapter's build directory below the physical temporary
+        directory, made once and removed with it."""
         with self._lock:
             if self._builds_dir is None:
-                builds_dir = Path(tempfile.mkdtemp(prefix="langadapter-c-"))
+                # By its physical path, as LangAdapter's own directories:
+                # macOS's lies below /var, a link, and gcov names a source as
+                # its compile named it.
+                builds_dir = Path(tempfile.mkdtemp(prefix="langadapter-c-",
+                                                   dir=_owned_directory._temporary_root()))
                 self._builds_dir = builds_dir
                 weakref.finalize(self, shutil.rmtree, str(builds_dir), True)
             return self._builds_dir
@@ -986,7 +1033,8 @@ class CAdapter(la.LangAdapter):
             self._merged_counts(prepared.build, prepared.target_object, [counters], counts_dir)
         except _gcov.CountsInconsistent as refused:
             return str(refused)
-        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            reraise_unresolved(error)
             return None
         return ""
 
@@ -1006,7 +1054,9 @@ class CAdapter(la.LangAdapter):
         refusal = self._refusal(request)
         if refusal is not None:
             return _timing.unmeasured(request, identity, *refusal, includes=includes)
-        if request.cpus is not None and _toolchain.which("taskset", self._environment()) is None:
+        # macOS has no processor affinity, whatever program PATH names taskset.
+        if request.cpus is not None and (_toolchain.system() == "macos" or _toolchain.which(
+                "taskset", self._environment()) is None):
             return _timing.unmeasured(request, identity, la.Outcome.UNSUPPORTED,
                                       "a processor set needs taskset, which this machine "
                                       "does not have", includes=includes)
@@ -1179,10 +1229,17 @@ class CAdapter(la.LangAdapter):
                             "the target")
         text = (done.stdout or "") + (done.stderr or "")
         if done.returncode != 0:
-            flags = "Mull's clang" if clang is not None else "its build's flags"
-            return self._step_failure(la.Outcome.INFRASTRUCTURE_FAILURE,
-                                      f"the target {build.operand} does not compile with "
-                                      f"{flags}", text, {str(stage) + os.sep: ""})
+            from dataclasses import replace
+
+            # The code under test does not compile, a collection failure as
+            # Python's target that does not import. Mull's clang is a tool.
+            outcome, flags = ((la.Outcome.INFRASTRUCTURE_FAILURE, "Mull's clang")
+                              if clang is not None
+                              else (la.Outcome.COLLECTION_FAILED, "its build's flags"))
+            return replace(self._step_failure(outcome, f"the target {build.operand} does not "
+                                              f"compile with {flags}", text,
+                                              {str(stage) + os.sep: ""}),
+                           target_compile=True)
         if clang is not None:
             # What clang said of the flags it ignored, for the run's record.
             (compile_dir / "compile.log").write_text(text, encoding="utf-8")
@@ -1332,7 +1389,8 @@ class CAdapter(la.LangAdapter):
               deadline: float, suite_root: str) -> "Optional[_Failure]":
         """Link the test program ``program`` from ``objects``, the test file's
         and the target's, and for the program a crash restarts the test
-        filter's: None when it linked. For ctest's
+        filter's, on macOS after the adapter's line-buffering object
+        (``data/line_buffered.c``): None when it linked. For ctest's
         tests, ``program`` is the directory of their relinked programs. ld's
         lines name a test file by its path under ``suite_root``, as the suite
         names it."""
@@ -1348,6 +1406,14 @@ class CAdapter(la.LangAdapter):
                 return None
             outcome, reason, text = failed
             return self._step_failure(outcome, reason, text)
+        if _toolchain.system() == "macos":
+            # First, so its constructor runs before a test file's own.
+            lines = self._data_object("line_buffered", "the adapter's line buffering",
+                                      "the adapter's line buffering does not compile",
+                                      deadline)
+            if isinstance(lines, _Failure):
+                return lines
+            objects = (lines, *objects)
         done = self._compile(build.link_command(objects, program,
                                                 coverage=coverage),
                              str(program.parent), deadline)
@@ -1383,7 +1449,8 @@ class CAdapter(la.LangAdapter):
             return None
         try:
             return self._run(argv, cwd=cwd, env=self._tool_environment(extra), timeout=remaining)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as expired:
+            reraise_unresolved(expired)
             return None
 
     def _step_failure(self, outcome: la.Outcome, reason: str, output: str,
@@ -1393,9 +1460,9 @@ class CAdapter(la.LangAdapter):
         path of ``named`` (a staged copy) by its name there, utest.h by its
         name, a file of the project or of a build's copy of it by its
         project-relative path, and any other file
-        of a work directory by its own name. A test file that does not compile
-        or link (``collection_failed``) carries the step as its
-        ``compile_error`` diagnostic."""
+        of a work directory by its own name. A test file or the target that
+        does not compile or link (``collection_failed``) carries the step as
+        its ``compile_error`` diagnostic."""
         root = Path(self.context.root)
         replaced = {**(named or {}), str(_utest.header_dir()) + os.sep: "",
                     str(root) + os.sep: "", str(root.resolve()) + os.sep: ""}
@@ -1435,7 +1502,8 @@ class CAdapter(la.LangAdapter):
         try:
             return self._runner.list_tests(program, self._run_test, cwd=cwd, env=env,
                                            timeout_s=timeout_s), None
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as expired:
+            reraise_unresolved(expired)
             return (), _utest.TestRun("", "timed_out", None,
                                       f"{program.name} --list-tests reached its timeout "
                                       f"of {timeout_s:g} s", "")
@@ -1679,13 +1747,17 @@ class CAdapter(la.LangAdapter):
             counters = directory / "counters" if whole.coverage else None
             env = self._environment(self._counter_variables(counters, prepared.target_object)
                                     if counters is not None else None)
-            one = self._runner.run_one(
-                program, name, lambda argv, **options: self._run_test(
-                    [*_utest.LINE_BUFFERED, *argv], **options),
-                cwd=str(directory), env=env, timeout_s=remaining)
+            one = self._runner.run_one(program, name, self._line_buffered_test,
+                                       cwd=str(directory), env=env, timeout_s=remaining)
             alone[name] = (one, counters is not None and one.outcome != "error"
                            and _gcov.counters_file(counters, notes) is None, counters)
         return alone
+
+    def _line_buffered_test(self, argv: Sequence[str], *, env: Mapping[str, str], **options):
+        """``_run_test`` of a program whose stdout is line-buffered
+        (``_utest.line_buffered``)."""
+        argv, env = _utest.line_buffered(argv, env)
+        return self._run_test(argv, env=env, **options)
 
     def _restart_program(self, prepared: "_Prepared", file: str, coverage: bool,
                          deadline: float) -> "Path | _Failure":
@@ -2076,20 +2148,6 @@ class CAdapter(la.LangAdapter):
         name, the same whatever the layout and comments."""
         return _structure.function_fingerprints(source)
 
-    def stage_pool(self, members: Any, *, setup: Any = ()) -> Any:
-        """Several suites' C test files as one pool, each file named for its
-        suite. ctest's tests are its CMake project's, which does
-        not pool: the operations layer refuses it (``operation_context_issue``).
-        Python tests of an extension: Python's."""
-        return _pool.stage(members, setup)
-
-    def operation_context_issue(self, name: str) -> str:
-        """Why ``name`` cannot run for these tests: ctest's tests do not
-        pool, which the operation report says."""
-        if name == "sources.stage_pool" and self._test_kind == "ctest":
-            return _CTEST_NO_POOL
-        return super().operation_context_issue(name)
-
     # The validity policy.
 
     def target_identity(self, target: str):
@@ -2243,7 +2301,8 @@ class CAdapter(la.LangAdapter):
                                      deadline=time.monotonic() + timeout_s)
         if not isinstance(prepared, _Failure):
             return (True, "", name)
-        if prepared.outcome is la.Outcome.COLLECTION_FAILED:
+        if prepared.outcome is la.Outcome.COLLECTION_FAILED and not prepared.target_compile:
+            # A target that does not compile says nothing about the text.
             return (False, prepared.output, name)
         detail = (f"the compile reached its timeout of {timeout_s:g} s"
                   if prepared.outcome is la.Outcome.TIMED_OUT else prepared.text())
@@ -2428,7 +2487,8 @@ class CAdapter(la.LangAdapter):
                                           coverage=coverage, deadline=deadline)
             if isinstance(staged, _Failure):
                 return self._ended(staged.outcome, staged.reason, identity,
-                                   output=staged.output, detail=staged.detail)
+                                   output=staged.output, detail=staged.detail,
+                                   diagnostics=staged.diagnostics)
             counters = scratch / "counters" if coverage else None
             harness = _extension.Harness(self, scratch / "python")
             run, report = harness.run(
@@ -2474,7 +2534,8 @@ class CAdapter(la.LangAdapter):
                                           coverage=False, deadline=deadline)
             if isinstance(staged, _Failure):
                 return self._ended(staged.outcome, staged.reason, identity,
-                                   output=staged.output, detail=staged.detail)
+                                   output=staged.output, detail=staged.detail,
+                                   diagnostics=staged.diagnostics)
             harness = _extension.Harness(self, scratch / "python")
             harness.configure(module=staged.build.module, extension=staged.extension)
             run = harness.python.run_as_delivered(self._inner_request(request, deadline),
@@ -2763,6 +2824,13 @@ class CAdapter(la.LangAdapter):
                   and isinstance(self._mull_tool(), _mull.Mull))
         return (_mull.ENGINE,) if usable else ()
 
+    def excluded_items(self, request):
+        """The target's excluded lines and branches, and with Mull the
+        excluded mutants of each catalogue, read from the object Mull's
+        compile writes (``_exclusions``). On macOS it is unsupported."""
+        from langadapter.c._exclusions import excluded_items
+        return excluded_items(self, request)
+
     def mutation_operators(self, engine: str = _mull.ENGINE) -> OperatorCatalogue:
         """The operators a run measures by default: Mull's default group. The
         set ``all`` is Mull's whole group."""
@@ -2896,8 +2964,11 @@ class _Failure:
     reason: str
     output: str = ""
     detail: Tuple[str, ...] = ()
-    #: ``compile_error`` for a test file that does not compile or link.
+    #: ``compile_error`` for a test file or the target that does not compile
+    #: or link.
     diagnostics: Tuple[RunDiagnostic, ...] = ()
+    #: Whether the step that failed is the target's compile.
+    target_compile: bool = False
 
     def text(self) -> str:
         return with_detail(self.reason, self.detail)

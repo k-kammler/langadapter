@@ -16,7 +16,6 @@
         - import_path_candidates
         - duplicate_test_names
         - merge_collisions
-        - stage_pool
         - is_test_file
         - order_dependent_mock_warnings
         - validate_source

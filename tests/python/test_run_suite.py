@@ -18,7 +18,7 @@ from langadapter.execution import LocalExecutor
 from langadapter.outcomes import Outcome
 from langadapter.python import _project_files
 from langadapter.execution import ENV_PREFIX
-from langadapter.python._plugins import JOURNAL_PLUGIN, instrument_identity
+from langadapter.python._plugins import JOURNAL_PLUGIN
 from langadapter.python._runs import PytestOptions, _SuiteRunner
 from langadapter.python.adapter import PythonAdapter
 from langadapter.runs import (
@@ -533,15 +533,10 @@ HANGS = ("import time\n\n\n"
          "def test_b_hangs():\n    time.sleep(120)\n")
 
 
-@pytest.mark.parametrize("carried", [False, True])
-def test_the_timeout_journal_names_the_test_the_timeout_ended(
-        tmp_path, carried, carried_instrument):
-    """On request, the journal names the test running at the timeout,
-    written by the journal plugin, or by the instrument a suite carries,
-    and nothing is written into the project."""
-    adapter, root, suite = _project(
-        tmp_path, {"test_hang.py": HANGS},
-        setup={"conftest.py": carried_instrument} if carried else None)
+def test_the_timeout_journal_names_the_test_the_timeout_ended(tmp_path):
+    """On request, the journal plugin names the test running at the
+    timeout, and nothing is written into the project."""
+    adapter, root, suite = _project(tmp_path, {"test_hang.py": HANGS})
     before = _tree(root)
     run = _run(adapter, suite, timeout_s=20, timeout_journal=True)
     assert _tree(root) == before
@@ -577,12 +572,12 @@ def test_a_journal_of_a_finished_run_names_no_test(tmp_path):
     assert run.active_at_end is None
 
 
-def test_the_journal_plugin_loads_only_without_an_instrument(tmp_path,
-                                                             carried_instrument):
-    """Where a suite carries the instrument, its hooks write the journal,
-    and the plugin beside it would write every line twice."""
+def test_the_journal_plugin_loads_whatever_the_setup_file_holds(tmp_path,
+                                                               carried_instrument):
+    """A setup file that holds an earlier suite's instrument is the
+    project's own, so the run asked for the journal loads the plugin."""
     variable = ENV_PREFIX + "TIMEOUT_EVIDENCE_DIR"
-    for carried, loaded in ((False, True), (True, False)):
+    for carried in (False, True):
         adapter, _root, suite = _project(
             tmp_path / f"project_{carried}", {"test_sign.py": GREEN},
             setup={"conftest.py": carried_instrument} if carried else None)
@@ -591,7 +586,7 @@ def test_the_journal_plugin_loads_only_without_an_instrument(tmp_path,
         runner = _SuiteRunner(adapter, SuiteRunRequest(
             suite=suite, timeout_s=60, timeout_journal=True))
         env, args, _report = runner._prepare(scratch)
-        assert (JOURNAL_PLUGIN in args) is loaded
+        assert JOURNAL_PLUGIN in args
         assert env[variable] == str(scratch / "journal")
 
 
@@ -862,31 +857,20 @@ SEEDED = ("import random\n\n\n"
           "    assert random.random() == 0.8444218515250481\n")
 
 
-def test_a_carried_instrument_restores_the_module_under_test(tmp_path,
-                                                             carried_instrument):
-    """The run names the module under test to an instrument a suite
-    carries, which restores it before each test."""
-    leaky = ("import sign\n\n\n"
-             "def test_a_rebinds():\n"
-             "    sign.sign = lambda x: 0\n"
-             "    assert sign.sign(5) == 0\n\n\n"
-             "def test_b_expects_the_module():\n"
-             "    assert sign.sign(5) == 1\n")
-    adapter, _root, suite = _project(tmp_path, {"test_leak.py": leaky},
-                                     setup={"conftest.py": carried_instrument})
-    assert _run(adapter, suite).outcome is Outcome.TEST_FAILURES
-    restored = _run(adapter, suite, module_under_test="sign.py")
-    assert restored.outcome is Outcome.COMPLETED
-
-
-def test_an_instrument_the_suite_carries_is_reported_as_the_suites(tmp_path,
-                                                                  carried_instrument):
+def test_a_setup_file_with_an_earlier_suites_instrument_is_the_projects_own(
+        tmp_path, carried_instrument):
+    """A setup file that holds the instrument earlier generated suites
+    carried runs as the project's own: no run names an instrument, and a
+    run as delivered with a session seed is not refused."""
     adapter, _root, suite = _project(tmp_path, {"test_seed.py": SEEDED},
                                      setup={"conftest.py": carried_instrument})
     run = _run(adapter, suite)
-    assert run.outcome is Outcome.COMPLETED
-    assert run.side_effects.instrument_source == "suite"
-    assert run.identity.instrument == instrument_identity(carried_instrument)
+    assert run.outcome is Outcome.COMPLETED, run.output
+    assert run.identity.instrument is None
+    assert (run.side_effects.instrument, run.side_effects.instrument_source) == (None, None)
+    delivered = _run(adapter, suite, session_seed=1)
+    assert delivered.side_effects.session_seed == 1
+    assert delivered.identity.instrument is None
 
 
 def test_the_isolating_configuration_is_written_and_reported(tmp_path):

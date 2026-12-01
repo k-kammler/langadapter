@@ -1,16 +1,14 @@
 """Source operations of the Python adapter (``langadapter.sources``), each
 reporting whether it applied, in ``PythonSources``, the adapter's base class,
-with ruff's finding count, a target's import line and pooled staging.
+with ruff's finding count and a target's import line.
 
 Structural operations use tree-sitter (``langadapter._treesitter``) in the
 calling process. Merging, normalization, collision resolution, import and
 collection pruning and skip stripping first ask the project interpreter and
 refuse a source it rejects. Pruning tests and finalizing check with
 tree-sitter only. A validator that cannot run is an infrastructure failure,
-never a syntax verdict. Pooled staging puts each file's suite slot in its
-name, since pytest imports a test file by its name, and stages the text
-unchanged. The static analysis that is the same in every language once the
-node kinds are fixed comes from ``langadapter._treesitter``.
+never a syntax verdict. The static analysis that is the same in every
+language once the node kinds are fixed comes from ``langadapter._treesitter``.
 """
 from __future__ import annotations
 
@@ -37,15 +35,7 @@ from langadapter.sources import (
     SourceValidation,
     StructureCheck,
     TestMetrics,
-    SourceObservation,
     _collision_answer,
-    SourceStatus,
-    PoolMember,
-    StagedFile,
-    StagedPool,
-    check_members,
-    check_setup,
-    unique_paths,
     SuiteAuditFlag,
     SuiteValidityFinding,
     TargetIdentity,
@@ -57,13 +47,12 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 import ast
-import io
-import tokenize
 from langadapter.python._profile import library_parser, parser_rejects
 import posixpath
 from langadapter.python._collisions import _node_line_span, _py_parse_import
 import hashlib
 from dataclasses import replace
+from langadapter._execution_scope import reraise_unresolved
 from langadapter.execution import _retain_scratch
 from langadapter.python._run_definition import (
     DISABLED_PLUGINS, pytest_arguments, pytest_command,
@@ -636,15 +625,6 @@ class PythonSources(LangAdapter):
         """Top-level function and class names and module-level assignment
         names that two sources share, without rewriting."""
         return self._merge_collisions(first, second)
-
-    def stage_pool(self, members: Any, *, setup: Any = ()) -> Any:
-        """Several suites' test files as one pool, each file named for its
-        suite (``langadapter.sources.StagedPool``)."""
-        from langadapter.sources import SourceObservation, SourceStatus
-        result = stage_pool(members, setup)
-        if isinstance(result, SourceObservation) and result.status is SourceStatus.PARSE_ERROR:
-            return replace(result, reason=str(self._reading_error(SourceReadError(result.reason))))
-        return result
 
     def is_test_file(self, path: Any) -> bool:
         """Recognize pytest/unittest filenames, including setup files."""
@@ -1346,7 +1326,8 @@ class PythonSources(LangAdapter):
                 timeout=30,
                 input=source,
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            reraise_unresolved(exc)
             return SourceValidation(
                 "timeout", "target parser timed out", 0, 0,
                 str(self.interpreter), source_sha256,
@@ -1636,7 +1617,8 @@ class PythonSources(LangAdapter):
                     r = self._executor().run(
                         cmd, cwd=project_root, env=env, timeout=timeout,
                     )
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
+                    reraise_unresolved(exc)
                     return templates.Load(False, stop="timed_out")
                 if r.returncode == 0:
                     return templates.Load(True)
@@ -1924,141 +1906,6 @@ def import_line(target_file_path: str, project_root: str) -> str:
         return f"import {dotted}"
     except ValueError:
         return f"import {Path(target_file_path).stem}"
-
-
-#: The module attributes that hold its file or name.
-_MODULE_NAMES = frozenset({"__file__", "__name__", "__module__", "__spec__"})
-
-
-def self_references(source: str, stem: str, suite: Sequence[str] = ()) -> Tuple[str, ...]:
-    """Where ``source`` refers to its own module in a way the staged name
-    changes at run time: its name ``stem`` or another suite module's name
-    (``suite``) in a string, or its file or name read at run time, except the
-    ``if __name__ == "__main__"`` guard, which pytest does not run. Empty when
-    the source does not tokenize."""
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except (tokenize.TokenError, SyntaxError):
-        return ()
-    texts = {tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
-    words = [(name, re.compile(r"(?<!\w)" + re.escape(name) + r"(?!\w)"))
-             for name in dict.fromkeys((stem, *suite))]
-    found = set()
-    for index, token in enumerate(tokens):
-        if token.type in texts:
-            for name, word in words:
-                if word.search(token.string):
-                    found.add(f"names its module {stem} in a string" if name == stem
-                              else f"names its suite's module {name} in a string")
-        elif token.type == tokenize.NAME and token.string in _MODULE_NAMES:
-            after = [t.string for t in tokens[index + 1:index + 3]]
-            if token.string == "__name__" and after[:1] == ["=="] and after[1:2] in (
-                    ['"__main__"'], ["'__main__'"]):
-                continue
-            found.add(f"reads its module's {token.string}")
-    return tuple(sorted(found))
-
-
-def _imported_modules(tree: ast.AST, name: str) -> Iterator[Tuple[str, ...]]:
-    """The module paths, as parts, an import in the file ``name`` can load: an
-    absolute import as written, with each name a ``from`` import takes, a
-    relative one resolved from the file's directory."""
-    file_dir = PurePosixPath(name).parent.parts
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                yield tuple(alias.name.split("."))
-        elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                if node.level - 1 > len(file_dir):
-                    continue
-                base = file_dir[:len(file_dir) - (node.level - 1)]
-            else:
-                base = ()
-            module = base + tuple(node.module.split(".")) if node.module else base
-            if node.module:
-                yield module
-            for alias in node.names:
-                if alias.name != "*":
-                    yield module + (alias.name,)
-
-
-def _unreadable_imports(member: PoolMember) -> Optional[str]:
-    """Why the imports of ``member``, needed to check that it imports no file
-    of its own suite, cannot be read, or None."""
-    try:
-        _syntax.parse(member.source)
-    except SyntaxError as error:
-        message = f"{error.msg} (line {error.lineno}, column {error.offset})"
-    else:
-        return None
-    return (f"the imports of {member.name} of suite {member.slot} cannot be read, and the pool "
-            f"checks that it imports no file of its own suite: {parser_rejects(message)}")
-
-
-def _own_suite_import(member: PoolMember, suite: Sequence[PoolMember]) -> Optional[str]:
-    """Why ``member`` (which parses) cannot be pooled because it imports a file
-    of its own suite, or None. A file is importable by its stem from its directory
-    (pytest puts it on the path) and by its path from an enclosing one, an
-    ``__init__.py`` by its directory's name."""
-    files = {}
-    for other in suite:
-        parts = PurePosixPath(other.name).with_suffix("").parts
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        for start in range(len(parts)):
-            files.setdefault(parts[start:], other)
-    for module in _imported_modules(_syntax.parse(member.source), member.name):
-        other = files.get(module)
-        if other is not None:
-            return (f"{member.name} of suite {member.slot} imports {'.'.join(module)}, "
-                    f"its suite's {other.name}, which the pool renames to "
-                    f"{staged_name(other.name, other.slot)}")
-    return None
-
-
-def staged_name(name: str, slot: str) -> str:
-    """The pooled name of the file ``name`` of suite ``slot``."""
-    path = PurePosixPath(name)
-    stem = path.stem
-    staged = f"{stem}_{slot}.py" if stem.startswith("test_") else f"test_{stem}_{slot}.py"
-    return (path.parent / staged).as_posix()
-
-
-def stage_pool(members: Sequence[PoolMember],
-               setup: Sequence[Tuple[str, str]] = (),
-               ) -> Union[StagedPool, SourceObservation]:
-    """The pool of ``members`` with the shared ``setup`` files, or an
-    observation that says why it cannot be staged: a parse error for a
-    member whose imports cannot be read, else unsupported."""
-    members = check_members(members)
-    setup = check_setup(setup)
-    files = []
-    for member in members:
-        if PurePosixPath(member.name).suffix != ".py":
-            return SourceObservation(SourceStatus.UNSUPPORTED,
-                                     reason=f"{member.name} is not a Python file")
-    for member in members:
-        unreadable = _unreadable_imports(member)
-        if unreadable is not None:
-            return SourceObservation(SourceStatus.PARSE_ERROR, parser=library_parser(), reason=unreadable)
-        suite = [m for m in members if m.slot == member.slot]
-        issue = _own_suite_import(member, suite)
-        if issue is not None:
-            return SourceObservation(SourceStatus.UNSUPPORTED, reason=issue)
-        stem = PurePosixPath(member.name).stem
-        files.append(StagedFile(member.slot, PurePosixPath(member.name).as_posix(),
-                                staged_name(member.name, member.slot), member.source,
-                                self_references=self_references(
-                                    member.source, stem,
-                                    [PurePosixPath(m.name).stem for m in suite])))
-    pool = StagedPool(tuple(files), setup)
-    issue = unique_paths(pool, by_name=True)
-    if issue is not None:
-        return SourceObservation(SourceStatus.UNSUPPORTED, reason=issue)
-    return pool
-
-
 
 
 def file_to_module_name(file_path: str, import_root: str, *,

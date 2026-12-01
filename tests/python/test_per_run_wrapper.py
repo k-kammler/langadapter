@@ -287,16 +287,16 @@ def test_written_wrapper_matches_the_host_platform(tmp_path):
     else:
         script = tmp_path / "session" / "_cr_fdlimit_run.sh"
         assert prefix == ["sh", script.as_posix()]
-        assert script.read_text(encoding="utf-8") == render(
-            engine_module._PER_RUN_WRAPPER_SH)
+        assert script.read_text(encoding="utf-8") == engine_module._per_run_wrapper_text(
+            True, mac=() if sys.platform == "darwin" else None)
 
     journal = (tmp_path / "evidence", "pkg/mod.py")
     engine_module._write_per_run_wrapper(tmp_path / "journaled", executable,
                                          journal)
     (written,) = (tmp_path / "journaled").iterdir()
     assert written.name == script.name
-    assert written.read_text(encoding="utf-8") == \
-        engine_module._per_run_wrapper_text(os.name != "nt", journal)
+    assert written.read_text(encoding="utf-8") == engine_module._per_run_wrapper_text(
+        os.name != "nt", journal, mac=() if sys.platform == "darwin" else None)
 
 
 def test_a_journal_adds_its_variables_and_nothing_else(tmp_path):
@@ -611,3 +611,109 @@ def test_the_python_wrappers_interpreter_takes_the_flags(tmp_path):
         assert prefix == ["python", "-X", "dev", (tmp_path / "session" / "_cr_run.py").as_posix()]
     else:
         assert prefix == ["sh", (tmp_path / "session" / "_cr_fdlimit_run.sh").as_posix()]
+
+
+#: The Mac wrapper's raise of the open-file limit, with the words that name
+#: kern.maxfilesperproc.
+_MAC_RAISE = (
+    '  if ! ulimit -S -n "$_want"; then\n'
+    '    echo "The open-file limit asked for is $_want, the hard limit is $_hard'
+    ' and {ceiling}." >&2\n'
+    '    exit 71\n'
+    '  fi\n')
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None,
+                    reason="the shell wrapper runs on POSIX hosts")
+@pytest.mark.parametrize("ceiling, want, words", [
+    (49152, 49152, "kern.maxfilesperproc is 49152"),
+    (None, 65536, "kern.maxfilesperproc could not be read")])
+def test_a_mac_wrapper_asks_for_no_more_than_the_kernel_allows(
+        tmp_path, monkeypatch, ceiling, want, words):
+    """On macOS a run asks for 65536 bounded by the hard limit and by
+    kern.maxfilesperproc, or by the hard limit alone when that cannot be
+    read. A refused raise stops the run with status 71 and a line that names
+    the limits. No other line differs from the Linux wrapper's."""
+    monkeypatch.setattr(engine_module, "_platform", lambda: "darwin", raising=False)
+    monkeypatch.setattr(engine_module, "_open_files_ceiling", lambda: ceiling, raising=False)
+    engine_module._write_per_run_wrapper(tmp_path / "session", sys.executable)
+    wrapper = tmp_path / "session" / "_cr_fdlimit_run.sh"
+    linux = render(engine_module._PER_RUN_WRAPPER_SH)
+    assert wrapper.read_text(encoding="utf-8") == linux.replace(
+        "_want=65536\n", f"_want={want}\n").replace(
+        '  ulimit -S -n "$_want" 2>/dev/null || true\n', _MAC_RAISE.format(ceiling=words))
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "limit_probe.py").write_text(
+        "import resource\nprint(resource.getrlimit(resource.RLIMIT_NOFILE)[0])\n",
+        encoding="utf-8")
+    (tmp_path / "scratch").mkdir()
+    result = subprocess.run(
+        ["sh", str(wrapper), sys.executable, "-m", "limit_probe"], cwd=tmp_path,
+        env=dict(os.environ, PYTHONPATH=str(modules), TMPDIR=str(tmp_path / "scratch")),
+        capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    asked = want if hard == resource.RLIM_INFINITY else min(want, hard)
+    expected = soft if soft == resource.RLIM_INFINITY or soft >= asked else asked
+    assert int(result.stdout.strip().splitlines()[-1]) == expected
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None,
+                    reason="the shell wrapper runs on POSIX hosts")
+def test_a_mac_wrapper_gives_the_tests_the_carried_variables(tmp_path, monkeypatch):
+    """The Mac wrapper names the carried variables, never their values. It
+    sets each one whose carrier is set, an empty value included, and drops
+    the carrier before the test process starts. On Linux the text is
+    unchanged."""
+    carried = ["DYLD_FRAMEWORK_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"]
+    monkeypatch.setattr(engine_module, "_platform", lambda: "linux", raising=False)
+    engine_module._write_per_run_wrapper(tmp_path / "linux", sys.executable, carried=carried)
+    assert (tmp_path / "linux" / "_cr_fdlimit_run.sh").read_text(encoding="utf-8") == render(
+        engine_module._PER_RUN_WRAPPER_SH)
+    monkeypatch.setattr(engine_module, "_platform", lambda: "darwin")
+    engine_module._write_per_run_wrapper(tmp_path / "session", sys.executable, carried=carried)
+    wrapper = tmp_path / "session" / "_cr_fdlimit_run.sh"
+    text = wrapper.read_text(encoding="utf-8")
+    assert all(f"LANGADAPTER_CARRIED_{name}" in text for name in carried)
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "linker_probe.py").write_text(
+        "import json, os\nprint(json.dumps({name: value for name, value in os.environ.items()"
+        " if name.startswith(('DYLD_', 'LANGADAPTER_CARRIED_'))}))\n", encoding="utf-8")
+    (tmp_path / "scratch").mkdir()
+    env = {name: value for name, value in os.environ.items() if not name.startswith("DYLD_")}
+    env.update(PYTHONPATH=str(modules), TMPDIR=str(tmp_path / "scratch"),
+               LANGADAPTER_CARRIED_DYLD_LIBRARY_PATH="/opt/my lib",
+               LANGADAPTER_CARRIED_DYLD_FRAMEWORK_PATH="")
+    result = subprocess.run(
+        ["sh", str(wrapper), sys.executable, "-m", "linker_probe"], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == {
+        "DYLD_LIBRARY_PATH": "/opt/my lib", "DYLD_FRAMEWORK_PATH": ""}
+    assert "/opt/my lib" not in text
+
+
+def test_the_ceiling_is_read_from_sysctl_by_its_path(monkeypatch):
+    """kern.maxfilesperproc comes from /usr/sbin/sysctl -n. Output that is
+    not a number, a failing sysctl and a missing one give None."""
+    seen = []
+
+    def sysctl(output="", status=0, error=None):
+        def run(argv, **kwargs):
+            seen.append(argv)
+            if error is not None:
+                raise error
+            if status and kwargs.get("check"):
+                raise subprocess.CalledProcessError(status, argv)
+            return subprocess.CompletedProcess(argv, status, output, "")
+        return run
+
+    for run, expected in ((sysctl("49152\n"), 49152), (sysctl("x\n"), None),
+                          (sysctl(status=1), None),
+                          (sysctl(error=FileNotFoundError("sysctl")), None)):
+        monkeypatch.setattr(subprocess, "run", run)
+        assert engine_module._open_files_ceiling() == expected
+    assert seen[0] == ["/usr/sbin/sysctl", "-n", "kern.maxfilesperproc"]

@@ -35,6 +35,9 @@ LAUNCHER_JARS = ("junit-platform-launcher-", "junit-platform-console-")
 #: The JDK a build tool needing a newer Java runs on (Gradle 9: 17). Tests
 #: still compile and run on the context's JDK.
 BUILD_JDK = "LANGADAPTER_BUILD_JAVA_HOME"
+#: The variables that name a build tool's launcher, for a project without
+#: its own wrapper, in a context's environment.
+LAUNCHER_VARIABLES = {"maven": "LANGADAPTER_MAVEN", "gradle": "LANGADAPTER_GRADLE"}
 _NEEDS_NEWER_JVM = re.compile(r"requires (?:JVM|Java) (\d+) or (?:later|newer)")
 #: A JVM flag switching assertions for every class (not ``-da:demo.Calc``).
 _ASSERTION_FLAG = re.compile(r"-(?:ea|da|enableassertions|disableassertions)")
@@ -162,7 +165,7 @@ def launcher(root: str, tool: str, environment: Mapping[str, str],
     for directory in _build_directories(root, tool, files):
         if files.is_file(directory / wrapper):
             return str(directory / wrapper)
-    named = environment.get(f"LANGADAPTER_{tool.upper()}")
+    named = environment.get(LAUNCHER_VARIABLES[tool])
     if named and files.is_file(named):
         return named
     if files.container:
@@ -290,14 +293,16 @@ def resolve(root: str, jdk: Jdk, executor: Executor, scratch: str, *,
             f"no Maven or Gradle build file at {root}; other Java builds are "
             "not supported"))
     if command is None:
+        variable = LAUNCHER_VARIABLES[tool]
+        named = ("names no file that exists" if environment.get(variable)
+                 else "is not set in the context's environment")
         return Resolution(Outcome.MISSING_SETUP, reason=(
-            f"no {tool} launcher: the project has no wrapper, "
-            f"LANGADAPTER_{tool.upper()} names no file that exists, and none is on "
-            f"the path"))
+            f"no {tool} launcher: the project has no wrapper, {variable} {named}, "
+            f"and none is on the path"))
     named = environment.get(BUILD_JDK)
     build = (jdk_module.read_in_container(named, executor, environment=environment, **budget)
              if named and isinstance(executor, ContainerExecutor)
-             else jdk_module.read(named) if named else jdk)
+             else jdk_module.read(named, environment) if named else jdk)
     if build is None:
         return Resolution(Outcome.MISSING_SETUP, reason=(
             f"{BUILD_JDK} names no JDK: {named}"))

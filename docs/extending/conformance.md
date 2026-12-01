@@ -52,8 +52,6 @@ collection_breaker="BROKEN = undefined_name\n\n\ndef test_ok():\n    assert True
 - `create` binds an adapter of the language to the context
 - the adapter declares its support as a `LanguageSupport` and its profile is a
   `VersionProfile` (`langadapter.versions`)
-- each of its `project_settings` has the kind `path`, `executable`, `choice`
-  or `text`, which `langadapter check` names too
 - an adapter that prunes collection breakers declares the unit it removes
   (the adapter's `collection_unit`), removes the example's
   `collection_breaker` and names what it removed, and leaves the result
@@ -67,7 +65,8 @@ collection_breaker="BROKEN = undefined_name\n\n\ndef test_ok():\n    assert True
 - where `provides_timeout_journal` is on, a run with the journal reports as
   consistently
 - coverage is measured where the capability report offers it and refused where
-  it does not
+  it does not, and the coverage of the example's `coverage_target` names its
+  statements
 - the quick check (`inspect_project`) reports on every operation, given the
   test files that lie inside the project (none for a suite outside it)
 - each of the language's own metric providers (`metric_providers`) gives every
@@ -128,6 +127,9 @@ What each sentence means, and where to look:
   the normal run's selection and test ids.
 - `coverage run: the suite did not run (<outcome>: <reason>)`: the coverage
   run failed where the normal run ran. Its reason says why.
+- `coverage run: the coverage of <target> holds no statements`: the coverage
+  run measured a source file with code as if it had none. Count the
+  target's statements, or give the example a `coverage_target` with code.
 - `per-test evidence: no evidence of a suite the normal run passed`, or `a
   green run of a suite whose normal run failed`: the same for the evidence
   run.

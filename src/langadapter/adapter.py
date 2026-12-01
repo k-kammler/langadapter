@@ -43,7 +43,8 @@ class ProjectSetting:
     caller's configuration directory on this machine and as given in a
     container, ``command`` the same but only a value naming a directory (a bare
     name stays a command on PATH), ``host file`` a file of this machine
-    also for a container, its links followed. Empty for none."""
+    also for a container, its links followed. Empty for none. Another kind
+    is refused with ``InvalidRequest``."""
 
     name: str
     purpose: str
@@ -54,13 +55,10 @@ class ProjectSetting:
     check: str = ""
     host_path: str = ""
 
-
-def _unknown_setting_kinds(settings: Any) -> Tuple[str, ...]:
-    """A problem for each of the project ``settings`` whose kind is none of
-    ``SETTING_KINDS``, as the check and the conformance check name it."""
-    return tuple(f"project_settings: the kind {setting.kind!r} of {setting.name} is not "
-                 f"{listed(SETTING_KINDS, 'or')}"
-                 for setting in settings if setting.kind not in SETTING_KINDS)
+    def __post_init__(self) -> None:
+        if self.kind not in SETTING_KINDS:
+            raise InvalidRequest("kind", f"the kind {self.kind!r} of {self.name} is not "
+                                         f"{listed(SETTING_KINDS, 'or')}")
 
 
 #: A variable's name in a test environment setting.
@@ -197,18 +195,13 @@ def _killing_tests(row: Mapping[str, Any]) -> List[Any]:
     return [TestId(**test) for test in row.get("killing_tests") or ()]
 
 
-def _matched(text: str, qualname: str, ids, *, by_name: bool = True) -> Optional[str]:
+def _matched(text: str, ids) -> Optional[str]:
     """The test of ``ids`` that ``text`` names: itself, else the only one
-    that is a longer or shorter dotted id of it, else with ``by_name`` the
-    only one ending in its qualified name."""
+    that is a longer or shorter dotted id of it."""
     if text in ids:
         return text
-    for found in ([test for test in ids if test.endswith("." + text) or text.endswith("." + test)],
-                  [test for test in ids if by_name and (test == qualname
-                                                        or test.endswith("." + qualname))]):
-        if len(found) == 1:
-            return found[0]
-    return None
+    found = [test for test in ids if test.endswith("." + text) or text.endswith("." + test)]
+    return found[0] if len(found) == 1 else None
 
 
 class LangAdapter:
@@ -350,7 +343,7 @@ class LangAdapter:
                     [row["killer"]] if row.get("killer") else ()))
                 continue
             for test in _killing_tests(row):
-                text = _matched(self.test_id_text(test), test.qualname, test_ids, by_name=False)
+                text = _matched(self.test_id_text(test), test_ids)
                 if text is None:
                     unmatched.append(str(test))
                 else:
@@ -363,8 +356,7 @@ class LangAdapter:
         """Kill tokens by suite and test from a stored kill matrix's killing
         tests: each goes to the suite ``file_to_index`` names for its file's
         name, matched there among ``test_ids_by_index`` as ``kill_tokens``
-        matches, or by its qualified name when the pooled file has another
-        name."""
+        matches."""
         from pathlib import PurePosixPath
 
         attributed: Dict[int, Dict[str, set]] = {}
@@ -372,7 +364,7 @@ class LangAdapter:
             for test in _killing_tests(row) if row.get("id") is not None else ():
                 index = file_to_index.get(PurePosixPath(test.file).name)
                 text = None if index is None else _matched(
-                    self.test_id_text(test), test.qualname, test_ids_by_index.get(index, set()))
+                    self.test_id_text(test), test_ids_by_index.get(index, set()))
                 if text is not None:
                     attributed.setdefault(index, {}).setdefault(text, set()).add(f"K:{row['id']}")
         return attributed
@@ -557,6 +549,12 @@ class LangAdapter:
         default, and then ``sources.code_smells`` is unsupported)."""
         return None
 
+    #: The listing of a target's excluded items behind
+    #: ``tests.excluded_items``: a method that takes an
+    #: ``ExcludedItemsRequest`` and returns ``ExcludedItems``. None, the
+    #: default, leaves the operation unsupported.
+    excluded_items: Optional[Callable[[Any], Any]] = None
+
     def metric_providers(self) -> Sequence[Any]:
         """The language's own metric providers (``langadapter.MetricProvider``),
         which every adapter object registers when its source operations are
@@ -739,7 +737,7 @@ class LangAdapter:
             backed = operations is not None and operations.execution_backed(method)
             setup_issue = self.execution_setup_issue() if backed else ""
             missing_runtime = backed and self._runtime_missing()
-            reason = ("no project runtime is available" if missing_runtime else setup_issue) if supported else (
+            reason = (self._runtime_missing_reason() if missing_runtime else setup_issue) if supported else (
                 self.operation_context_issue(name) or "operation is not implemented")
             result.append(OperationCapability(
                 name, supported, reason,
@@ -748,8 +746,6 @@ class LangAdapter:
                 execution_kinds=operations.execution_kinds(method) if operations is not None else (),
                 evidence_granularity=(operations.evidence_granularity(method)
                                       if group in ("tests", "mutations") and supported else ()),
-                resolution_methods=(operations.resolution_methods(method)
-                                    if group == "mutations" and supported else ()),
                 # A setup issue names its own remedy in the reason, and an
                 # operation the adapter does not implement has no next step.
                 action="select the project's runtime" if supported and missing_runtime else None))
@@ -811,7 +807,7 @@ class LangAdapter:
         operations = self.operation_capabilities()
         if self._runtime_missing():
             return CapabilityReport(self.language, "", Outcome.MISSING_SETUP,
-                                    "no project runtime is available", self.context.runtime_version,
+                                    self._runtime_missing_reason(), self.context.runtime_version,
                                     (), (), "none", (), operations=operations)
         path = getattr(self.context.interpreter, "path", None) or ""
         runner_issue = self._container_runner_issue()
@@ -838,7 +834,7 @@ class LangAdapter:
         return replace(report, operations=tuple(resolved))
 
     def operation_context_issue(self, name: str) -> str:
-        """Why the operation ``name``, such as ``sources.stage_pool``, cannot
+        """Why the operation ``name``, such as ``tests.run_suite``, cannot
         run in this context, found without starting a tool, or "". With a
         reason, the operation is unsupported, and the operation report and
         the operation's own answer give that reason in place of "operation
@@ -856,6 +852,11 @@ class LangAdapter:
         """Whether the context names no project runtime."""
         runtime = self.context.interpreter
         return runtime is None or runtime.path is None
+
+    def _runtime_missing_reason(self) -> str:
+        """The reason a run, the capability probe and each execution-backed
+        operation give when the context names no project runtime."""
+        return "no project runtime is available"
 
     def _container_runner_issue(self) -> str:
         """Why a container context's runner cannot start, found without
@@ -878,7 +879,7 @@ class LangAdapter:
         not on PATH or a setup issue is ``missing_setup``, a runtime the
         language does not support is ``unsupported``."""
         if self._runtime_missing():
-            return Outcome.MISSING_SETUP, "no project runtime is available"
+            return Outcome.MISSING_SETUP, self._runtime_missing_reason()
         runner_issue = self._container_runner_issue()
         if runner_issue:
             return Outcome.MISSING_SETUP, runner_issue

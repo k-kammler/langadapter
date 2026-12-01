@@ -91,7 +91,7 @@ def prepare_setup(context: ProjectContext, executor, request, directory: Path, *
             environment = context.environment
             selected = (jdks.read_in_container(context.interpreter.path, executor,
                         environment=environment, deadline=total_deadline) if container
-                        else jdks.read(context.interpreter.path))
+                        else jdks.read(context.interpreter.path, environment))
             remaining(total_deadline, None, "warmed JDK selection")
             if selected is None:
                 return SetupObservation(Outcome.MISSING_SETUP, "the selected runtime is not a JDK")

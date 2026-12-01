@@ -2,7 +2,6 @@
 import hashlib
 import sys
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -13,10 +12,6 @@ from langadapter.python.adapter import PythonAdapter
 from langadapter.runs import SuiteRunRequest
 from langadapter.suites import Suite
 
-#: The determinism instrument as a suite delivered with it carries it.
-CARRIED_INSTRUMENT = Path(__file__).with_name("carried_instrument.txt").read_text(
-    encoding="utf-8")
-
 
 def _fixture(tmp_path, files):
     root = tmp_path / "project"
@@ -26,19 +21,16 @@ def _fixture(tmp_path, files):
         (suite / name).write_text(text, encoding="utf-8")
     adapter = PythonAdapter(ProjectContext(
         str(root), Interpreter(path=sys.executable)))
-    # A suite delivered with the instrument: the shim, then the instrument.
+    # A prepared suite: its setup file holds the import shim.
     prepared = adapter.prepare_suite(str(suite))
     assert prepared.outcome == Outcome.COMPLETED
-    conftest = suite / "conftest.py"
-    conftest.write_text(conftest.read_text(encoding="utf-8") + CARRIED_INSTRUMENT,
-                        encoding="utf-8")
     request = SuiteRunRequest(
         Suite(str(suite), tuple(files), prepared.setup_files),
         timeout_s=60, session_seed=1, isolation_config=True)
     return adapter, request, suite
 
 
-def test_carried_instrument_is_removed_without_changing_the_input(tmp_path):
+def test_a_run_as_delivered_changes_no_input(tmp_path):
     adapter, request, suite = _fixture(tmp_path, {"test_state.py":
         "import random\n"
         "def test_seed():\n    assert random.random() == random.Random(0).random()\n"})

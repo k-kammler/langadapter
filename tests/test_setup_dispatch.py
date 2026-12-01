@@ -434,7 +434,7 @@ def test_public_export_redacts_all_operation_metadata_and_authorization_with_or_
             selected.context if selected_context else None, selected.inputs,
             (lb.ProjectSetupItem("runtime", True, None, None, reason=text),),
             (lb.OperationCapability("tests.run_suite", True, reason=text,
-                execution_kinds=(text,), evidence_granularity=(text,), resolution_methods=(text,)),))
+                execution_kinds=(text,), evidence_granularity=(text,)),))
 
     monkeypatch.setattr(native, "inspect_project" if scope == "inspection" else "verify_project", assessed)
     value = getattr(lb, "inspect_project" if scope == "inspection" else "verify_project")(native.language, request(context))

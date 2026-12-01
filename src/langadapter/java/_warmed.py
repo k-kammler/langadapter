@@ -684,19 +684,19 @@ def _processor_prefix(request, environment, executor, cwd):
 def _identity(context, request, prepared=None, built_root=None) -> WarmedBenchmarkIdentity:
     """The functional settings and inputs. Before setup the toolchain is unknown."""
     toolchain, build_tool, engine, project_inputs = ToolchainIdentity.of(unknown("java")), None, None, ()
-    jvm_args = tuple(context.interpreter_flags)
+    runtime_args = tuple(context.interpreter_flags)
     if prepared is not None:
         tools = (("junit-platform", prepared.tools.platform),)
         if prepared.tools.junit4:
             tools += (("junit4", prepared.tools.junit4),)
         toolchain = ToolchainIdentity.of(version_of(prepared.jdk), tools)
         build_tool, engine = prepared.project.build_tool, prepared.tools.platform
-        jvm_args = (*prepared.project.test_jvm_args, *context.interpreter_flags)
+        runtime_args = (*prepared.project.test_jvm_args, *context.interpreter_flags)
         project_inputs = _project_inputs(context, prepared.project, built_root)
     return WarmedBenchmarkIdentity(
         suite=request.suite.identity(), project_inputs=project_inputs, toolchain=toolchain,
         execution=execution_identity(context),
-        build_tool=build_tool, build_version=None, engine_version=engine, jvm_args=jvm_args,
+        build_tool=build_tool, build_version=None, engine_version=engine, runtime_args=runtime_args,
         runner_options=(), mode="warmed_jvm", timing_boundary="junit_launcher_execute",
         state_policy=request.state_policy, forks=request.forks, warmup_runs=request.warmup_runs,
         runs=request.runs, iteration_timeout_s=request.iteration_timeout_s,

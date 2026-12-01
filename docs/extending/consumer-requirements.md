@@ -42,12 +42,12 @@ Before any phase, a run reads the project's capability report for the
 families of Testuary's profile.
 
 - Run tests is required in every run. Coverage is required when a
-  generation phase or Finishing runs. Mutation is required when the
-  mutation phase runs, when Finishing measures mutation, or when a
-  generation phase runs while the phase ends measure mutation. A required
-  family your language lacks refuses the run with "required tools are
-  missing for this run", and no phase runs. A capability report that does
-  not complete refuses the run the same way.
+  generation phase or Finishing runs. Mutation is required when a
+  generation phase runs, since every phase end measures mutation, and when
+  Finishing measures mutation. A required family your language lacks
+  refuses the run with "required tools are missing for this run", and no
+  phase runs. A capability report that does not complete refuses the run
+  the same way.
 - An optional family your language lacks gives its fallback. The run lists
   each such family under "Optional language adapter features this run goes
   without" and records the fallback under `fallbacks` in the run's records.
@@ -95,12 +95,13 @@ the fallback below when it does not.
 - **Coverage.** Every phase measures the target's coverage with
   `tests.run_suite` and a `coverage_target`.
 - **Mutation.** The mutation phase measures mutants with the language's
-  engine, and so does its phase end. The starter and coverage phase ends
-  measure mutation while `[main] phase_end_mutation` is on, and Finishing
-  while `[finishing] measure_mutation` is on. An engine that cannot start
-  there is an error, not a fallback. A run that measures mutation outside a
-  container also asks your adapter whether it refuses the session directory
-  or the number of workers, and a refusal stops the run before any phase.
+  engine, and so does every phase end, so every run with a generation phase
+  requires mutation. Finishing measures mutation while
+  `[finishing] measure_mutation` is on. An engine that cannot start in any
+  of these measurements is an error, not a fallback. A run that measures
+  mutation outside a container also asks your adapter whether it refuses
+  the session directory or the number of workers, and a refusal stops the
+  run before any phase.
 - **Load repair** and **import pruning.** In the starter phase and at the
   phase ends, they repair a generated suite that does not load. Without load
   repair, such a suite is discarded. Without import pruning, a suite with an
@@ -125,9 +126,7 @@ the fallback below when it does not.
   normalizes a suite's sources in the starter phase and when the coverage
   and mutation phases start. Without merging, the phase end keeps the
   better single candidate, by mutation score, then branch coverage, then
-  line coverage, then the timing tie-break. With `[starter] suite_mutation`
-  set to `derive` or `both`, the starter phase end stages its suites as one
-  pool with `sources.stage_pool`, and without it measures each suite alone.
+  line coverage, then the timing tie-break.
 - **Per-test evidence.** At each phase end, each test's coverage and kills
   decide the reduction. Without it, the reduction is skipped and each phase
   chooses among unreduced suites, and the starter phase end scores each
@@ -186,10 +185,8 @@ asks for neither code smells nor delivered runs.
 
 | Setting | What it changes |
 | --- | --- |
-| [`[main] phase_end_mutation`](https://k-kammler.github.io/testuary/reference/settings/#main) | On, the starter and coverage phase ends measure mutation, so a run with a generation phase requires mutation. |
 | [`[finishing] measure_mutation`](https://k-kammler.github.io/testuary/reference/settings/#finishing) | On, Finishing measures mutation, so a run that reaches Finishing requires mutation. |
 | [`[mutation] engine`](https://k-kammler.github.io/testuary/reference/settings/#mutation) | The engine among those your language declares. A name your language does not declare is refused, except Testuary's default name, which takes your language's first engine. |
-| [`[starter] suite_mutation`](https://k-kammler.github.io/testuary/reference/settings/#starter) | `derive` and `both` stage the starter suites as one pool, through merging. |
 | [`[timing] measure`](https://k-kammler.github.io/testuary/reference/settings/#timing) | On, Finishing records the chosen suite's run time, through timing. |
 | [`[finishing] measure_lint`](https://k-kammler.github.io/testuary/reference/settings/#finishing) | On, Finishing counts code smells, and the check asks for them. |
 | `report_reverse_order_failures` in [`[coverage]`](https://k-kammler.github.io/testuary/reference/settings/#coverage) and [`[mutation]`](https://k-kammler.github.io/testuary/reference/settings/#mutation) | On, that phase adds the reverse-order note, and the check asks for delivered runs. |

@@ -49,7 +49,8 @@ def parser(prog: str = "langadapter") -> argparse.ArgumentParser:
         help="Check a language adapter, for every consumer or for one (--for).",
         description="Check a language adapter: which facts and hooks it provides, in the "
                     "order of the reference page Hooks and facts, or by the levels of a "
-                    "consumer.")
+                    "consumer. Its project takes LANGADAPTER_MAVEN, LANGADAPTER_GRADLE and "
+                    "LANGADAPTER_BUILD_JAVA_HOME from this process's environment.")
     check.add_argument("language", nargs="?",
                        help="A registered language. Without it, list the languages and "
                             "consumers.")
@@ -298,7 +299,7 @@ def _example(language: str, example_dir: Path) -> Any:
     import shutil
 
     import langadapter as la
-    from langadapter.check import _example_sources
+    from langadapter.check import _command_environment, _example_sources
     from langadapter.conformance import AdapterExample
     from langadapter.errors import InvalidRequest
     root = example_dir.resolve()
@@ -309,7 +310,8 @@ def _example(language: str, example_dir: Path) -> Any:
             f"the example's tests run with {runtime}, the language's runtime, and no {runtime} "
             f"is on PATH. Put the project's {runtime} first on PATH, such as by activating its "
             "environment."))
-    context = la.ProjectContext(str(root), la.Interpreter(path=found) if found else None)
+    context = la.ProjectContext(str(root), la.Interpreter(path=found) if found else None,
+                                environment=_command_environment())
     adapter = la.create(language, context)
     tests = [Path(test).relative_to(root).as_posix() for test in adapter.test_files([str(root)])]
     if not tests:

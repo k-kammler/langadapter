@@ -655,7 +655,7 @@ def run_session(spec: Dict[str, Any]) -> int:
     run_init = bool(spec.get("run_init", True))
     run_filter = bool(spec.get("run_filter", False))
     progress_interval = int(spec.get("progress_interval", 0) or 0)
-    # The prefix of the variables the measurement instrument reads.
+    # The prefix of the variables the runs' plugins read.
     env_prefix = str(spec.get("env_prefix", "LANGADAPTER_"))
     src_root_env = spec.get("mutation_source_root_env",
                             f"{env_prefix}MUTATION_SOURCE_ROOT")
@@ -713,8 +713,8 @@ def run_session(spec: Dict[str, Any]) -> int:
     tmp_dir, run_tmp = _session_tmpdir()
     local_dirs.append(tmp_dir)
     base_env["TMPDIR"] = str(run_tmp)
-    # The journal plugin a suite without the instrument loads (``-p`` in the
-    # test command) imports in every run, a worker's included.
+    # The journal plugin each run loads (``-p`` in the test command)
+    # imports in every run, a worker's included.
     plugin_dir = spec.get("journal_plugin_dir")
     if plugin_dir:
         base_env["PYTHONPATH"] = f"{plugin_dir}{os.pathsep}{base_env['PYTHONPATH']}"
@@ -729,8 +729,7 @@ def run_session(spec: Dict[str, Any]) -> int:
     # A run the per-mutant clock kills has already flushed its lines to
     # the live dir, so its evidence survives. Only a kill of the whole
     # session loses journals, which matches their best-effort contract.
-    # A request may turn the journal off. The module stays named for the
-    # per-test restore. Without a journal no evidence of an earlier
+    # A request may turn the journal off. Without a journal no evidence of an earlier
     # invocation may stay where the capture pairs it. A verification
     # batch or an adjudication of the session (``keep_evidence``) keeps
     # the journals of the invocations before it in numbered directories, and
@@ -881,11 +880,10 @@ def run_session(spec: Dict[str, Any]) -> int:
             w_env["PYTHONPATH"] = _clone_pythonpath(
                 w_env.get("PYTHONPATH", ""), project_root, clone_dir, import_roots)
             w_env[src_root_env] = str(clone_dir)
-            if module_path:
-                w_env[f"{env_prefix}MUTATION_TARGET"] = str(module_path)
             if journal:
                 worker_evidence = evidence_live / clone_dir.name
                 w_env[f"{env_prefix}TIMEOUT_EVIDENCE_DIR"] = str(worker_evidence)
+                w_env[f"{env_prefix}JOURNAL_MODULE"] = str(module_path)
             if probe_env is None:
                 probe_env, probe_cwd = dict(w_env), clone_dir
             try:
@@ -976,11 +974,10 @@ def run_session(spec: Dict[str, Any]) -> int:
             _write_inventory(project_root, root_inventory, root_keep)
             base_env[f"{env_prefix}RUN_INVENTORY"] = str(root_inventory)
             base_env[f"{env_prefix}RUN_KEEP"] = "\n".join(root_keep)
-        if module_path:
-            base_env[f"{env_prefix}MUTATION_TARGET"] = str(module_path)
         if journal:
             local_evidence = evidence_live / "local"
             base_env[f"{env_prefix}TIMEOUT_EVIDENCE_DIR"] = str(local_evidence)
+            base_env[f"{env_prefix}JOURNAL_MODULE"] = str(module_path)
         _log("local distributor (sequential, single process)")
 
         def _teardown() -> None:

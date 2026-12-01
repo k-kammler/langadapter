@@ -24,8 +24,8 @@ release of its test.
 | [Runs](runs.md) | `langadapter.runs`: requests and results of test operations, warmed suite timing included |
 | [Outcomes and identity](outcomes.md) | `langadapter.outcomes`: outcomes, identities and observation records |
 | [Setup and capabilities](setup.md) | `langadapter.setup`, `langadapter.capabilities` |
-| [Mutation](mutation.md) | `langadapter.mutation`: requests, runs, sessions, per-suite runs, resolutions, evidence, outcomes and kill matrices |
-| [Sources](sources.md) | `langadapter.sources`: source operations, pools and structural metrics |
+| [Mutation](mutation.md) | `langadapter.mutation`: requests, runs, sessions, per-suite runs, evidence, outcomes and kill matrices |
+| [Sources](sources.md) | `langadapter.sources`: source operations and structural metrics |
 | [Python](python.md) | the Python adapter, with Cosmic Ray settings and kill attribution (`langadapter.python.cosmic_ray`), pytest options, the directory of an interpreter environment inside the project, bytecode and suite setup (`langadapter.python.project`), and source analysis and repair (`langadapter.python.source_analysis`) |
 | [Java](java.md) | the Java adapter and its source analysis |
 | [C](c.md) | the C adapter (`langadapter.c.adapter`): `CAdapter` and its runner options `CRunOptions` |

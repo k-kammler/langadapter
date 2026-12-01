@@ -506,59 +506,6 @@ def test_a_test_files_skeleton_names_its_tests_as_utest_does(tmp_path):
     assert adapter.optimization_metrics(TESTS)["function_count"] == 5
 
 
-def test_two_suites_pool_under_names_of_their_own(tmp_path):
-    """As Python's: each file named for its suite, with the way back. A C
-    test file is its own program, so its tests keep their names."""
-    from langadapter.sources import PoolMember, StagedPool
-
-    adapter = _adapter(tmp_path)
-    assert adapter.sources.supports("stage_pool")
-    pool = adapter.stage_pool([PoolMember("s1", "test_calc.c", TESTS),
-                               PoolMember("s2", "test_calc.c", TESTS)])
-    assert isinstance(pool, StagedPool)
-    assert [(f.slot, f.original, f.path, f.self_references) for f in pool.files] == [
-        ("s1", "test_calc.c", "test_calc_s1.c", ()), ("s2", "test_calc.c", "test_calc_s2.c", ())]
-    pooled = la.TestId("test_calc_s2.c", "clamp.below_the_range",
-                       text="test_calc_s2.c::clamp.below_the_range")
-    assert pool.original_test(pooled) == ("s2", la.TestId(
-        "test_calc.c", "clamp.below_the_range", None, "test_calc.c::clamp.below_the_range"))
-    assert pool.slot_of_killer("test_calc_s1.c::buffer.starts_empty") == "s1"
-
-
-def test_a_pool_refuses_or_notes_what_its_names_would_change(tmp_path):
-    from langadapter.sources import PARSE_ERROR, PoolMember, SourceObservation
-
-    adapter = _adapter(tmp_path)
-    refused = adapter.stage_pool([PoolMember("s1", "test_calc.py", "def test(): pass\n")])
-    assert isinstance(refused, SourceObservation) and refused.status.value == "unsupported"
-    assert adapter.stage_pool([PoolMember("s1", "test_calc.c", "UTEST(a, b) {")]).status.value \
-        == PARSE_ERROR
-    sibling = adapter.stage_pool([
-        PoolMember("s1", "test_calc.c", '#include "test_helpers.c"\n' + TESTS),
-        PoolMember("s1", "test_helpers.c", "static int helper(void) { return 1; }\n")])
-    assert sibling.status.value == "unsupported" and "test_helpers.c" in sibling.reason
-    named = adapter.stage_pool([PoolMember(
-        "s1", "test_calc.c", TESTS.replace("ASSERT_EQ(0L, clamp(-5, 0, 10));",
-                                           'ASSERT_TRUE(__FILE__[0] != 0);'))])
-    assert named.files[0].self_references == ("reads its file's name (__FILE__)",)
-
-
-def test_ctests_tests_do_not_pool_and_the_report_says_so(tmp_path):
-    """ctest's tests are its CMake project's: the operation report says the
-    pool is unsupported, with the reason a call answers, so a run that pools
-    records its fallback."""
-    from langadapter.sources import PoolMember
-
-    adapter = CAdapter(la.ProjectContext(
-        root=str(tmp_path), environment=CAdapter.context_environment({"c_tests": "ctest"})))
-    pool = next(item for item in adapter.operation_capabilities()
-                if item.name == "sources.stage_pool")
-    assert not pool.supported and "CMake project" in pool.reason
-    assert not adapter.sources.supports("stage_pool")
-    refused = adapter.sources.stage_pool([PoolMember("s1", "test_calc.c", TESTS)])
-    assert refused.status.value == "unsupported" and refused.reason == pool.reason
-
-
 def test_skip_removal_keeps_a_c_test_file_as_it_is(tmp_path):
     """utest.h has no statement that skips a whole file: UTEST_SKIP stands in
     a test or a fixture's setup, which Python's rule keeps as well."""

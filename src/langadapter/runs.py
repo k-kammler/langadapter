@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import math
-from typing import Callable, Any, Dict, FrozenSet, Optional, Sequence, Tuple
+from typing import Callable, Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 from langadapter.errors import InvalidRequest
 from langadapter.outcomes import (
     ExecutionIdentity,
@@ -27,6 +27,10 @@ import re
 import statistics
 from fractions import Fraction
 from statistics import mean, median, stdev
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from langadapter.exclusions import ExcludedItems, RemainingCoverage
 
 
 def _count(value: int, name: str, *, minimum: int = 0) -> None:
@@ -423,8 +427,8 @@ class WarmedBenchmarkIdentity:
       does not read: None.
     - ``engine_version``: the version of the JUnit Platform that ran the
       tests.
-    - ``jvm_args``: the arguments of the fork JVMs: the project's test JVM
-      arguments, then the context's interpreter flags.
+    - ``runtime_args``: the arguments of each fork's runtime, for Java the
+      project's test JVM arguments, then the context's interpreter flags.
     - ``runner_options``: the runner options as pairs of texts, empty for
       Java.
     - ``mode``: ``warmed_jvm``.
@@ -449,7 +453,7 @@ class WarmedBenchmarkIdentity:
     build_tool: str | None
     build_version: str | None
     engine_version: str | None
-    jvm_args: tuple[str, ...]
+    runtime_args: tuple[str, ...]
     runner_options: tuple[tuple[str, str], ...]
     mode: str
     timing_boundary: str
@@ -465,7 +469,7 @@ class WarmedBenchmarkIdentity:
     schema_version: int = 1
 
     def __post_init__(self) -> None:
-        for name in ("suite", "project_inputs", "jvm_args"):
+        for name in ("suite", "project_inputs", "runtime_args"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, "runner_options", tuple(tuple(pair) for pair in self.runner_options))
         if self.requested_cpus is not None:
@@ -536,7 +540,6 @@ class WarmedSuiteBenchmark:
     - ``clock``: ``java.lang.System.nanoTime``, the clock of the samples.
     - ``unit``: ``ns``, the unit of the samples.
     - ``state_policy``: the request's ``state_policy``, ``native_lifecycle``.
-    - ``comparison``: always ``not_assessed``.
     - ``mean_of_fork_means_ms``: the mean of the forks' ``mean_ms``.
     - ``median_of_fork_medians_ms``: the median of the forks' ``median_ms``.
     - ``sample_min_ms``: the shortest sample of all forks in milliseconds.
@@ -573,7 +576,6 @@ class WarmedSuiteBenchmark:
     clock: str = "java.lang.System.nanoTime"
     unit: str = "ns"
     state_policy: str = "native_lifecycle"
-    comparison: str = "not_assessed"
     mean_of_fork_means_ms: float | None = None
     median_of_fork_medians_ms: float | None = None
     sample_min_ms: float | None = None
@@ -605,8 +607,7 @@ class WarmedSuiteBenchmark:
         if not isinstance(self.identity, WarmedBenchmarkIdentity):
             raise InvalidRequest("identity", "must be WarmedBenchmarkIdentity")
         _metadata(self)
-        for name, expected in (("clock", "java.lang.System.nanoTime"), ("unit", "ns"),
-                               ("comparison", "not_assessed")):
+        for name, expected in (("clock", "java.lang.System.nanoTime"), ("unit", "ns")):
             if getattr(self, name) != expected:
                 raise InvalidRequest(name, f"must be {expected}")
         if (self.requested_forks, self.requested_warmup_runs, self.requested_runs,
@@ -730,16 +731,15 @@ class SuiteRunRequest:
       files written between runs.
     - ``timeout_journal``: the per-test journal, from which the result names
       the test that was running when a timeout or a crash ended the run
-      (``SuiteRun.active_at_end``), written by a plugin of the adapter, or
-      by the determinism instrument a suite's setup file carries.
+      (``SuiteRun.active_at_end``), written by a plugin of the adapter.
 
     ``record_leaks`` records the tests that added, rebound or removed a name
     of the module under test or left xarray's options or numpy's error or
-    print settings changed (``SuiteRun.leaks``): the determinism instrument
-    records them when the suite's setup file carries one, else a read-only
+    print settings changed (``SuiteRun.leaks``), with a read-only
     observer loaded with the run, which compares each test's start and end
     and restores nothing. ``module_under_test`` (by default the coverage
-    target) is the module it compares. ``session_seed`` runs the suite as
+    target) is the module it compares, and the module a run in a prepared
+    copy checks the tests import from the copy. ``session_seed`` runs the suite as
     delivered: with Python's hash seed, the global
     generators of ``random``, numpy and sympy, and hypothesis's seed option
     set to it once when the session starts, 0 to ``2**32 - 1`` as Python's
@@ -830,6 +830,66 @@ class RunCounts:
     skipped: Optional[int] = None
 
 
+#: The schema version of the coverage matrix ``to_coverage_matrix`` writes
+#: and ``from_coverage_matrix`` reads.
+_COVERAGE_MATRIX_SCHEMA = 1
+
+
+def _matrix_entry(entry: Any, list_name: str, keys: Tuple[str, ...],
+                  statuses: Tuple[str, str]) -> Tuple[Tuple[int, ...], bool]:
+    """The whole numbers at ``keys`` of one entry of a coverage matrix's list
+    ``list_name``, and whether its status is the first of ``statuses``,
+    else refused naming the field."""
+    if not isinstance(entry, Mapping):
+        raise InvalidRequest(list_name, "holds an entry that is not a mapping")
+    values = tuple(entry.get(key) for key in keys)
+    for key, value in zip(keys, values):
+        if type(value) is not int:
+            raise InvalidRequest(f"{list_name}.{key}", f"is {value!r}, not a whole number")
+    status = entry.get("status")
+    if status not in statuses:
+        raise InvalidRequest(f"{list_name}.status", f"is {status!r}, not {statuses[0]} or {statuses[1]}")
+    return values, status == statuses[0]
+
+
+def _require_listing(excluded: Any, target: str) -> None:
+    """Refuse anything but a completed ``ExcludedItems`` of ``target``."""
+    from langadapter.exclusions import ExcludedItems
+
+    if not isinstance(excluded, ExcludedItems):
+        raise InvalidRequest("excluded", "must be ExcludedItems")
+    if excluded.outcome is not Outcome.COMPLETED:
+        raise InvalidRequest("excluded", f"is {excluded.outcome.value}, so its items are unknown")
+    if excluded.target != target:
+        raise InvalidRequest("excluded", f"lists items of {excluded.target}, not of {target}")
+
+
+def _count_reached(branches: Sequence[BranchItem], item: Any, covered: set, taken: set,
+                   gone: set, marked: set) -> bool:
+    """Whether the count ``item`` is reached, judged on its line's branches
+    not yet ``gone``. Its number drops by the ``marked`` branches of its line,
+    the untaken exact items, since one may name the branch it stands for.
+    When it is not reached, the untaken branches it removes, the highest
+    ordinals first, join ``gone``."""
+    line = [b for b in branches if b.source == item.line and b not in gone]
+    untaken = sorted((b for b in line if b not in taken), key=lambda b: -b.destination)
+    count = min(max(item.count - sum(b.source == item.line for b in marked), 0), len(line))
+    if covered.intersection(item.enters) or len(line) - len(untaken) > len(line) - count:
+        return True
+    gone.update(untaken[:count])
+    return False
+
+
+def _without(observation: "CoverageObservation", dead: set, gone: set) -> "CoverageObservation":
+    """``observation`` without the statements ``dead`` and the branches
+    ``gone``. Its covered and traced lines stay, since no dead line is
+    covered."""
+    return replace(observation,
+                   statements=tuple(n for n in observation.statements if n not in dead),
+                   branches=tuple(b for b in observation.branches if b not in gone),
+                   taken=tuple(b for b in observation.taken if b not in gone))
+
+
 @dataclass(frozen=True)
 class CoverageObservation:
     """The coverage of one target: its statements and the statements the
@@ -888,7 +948,7 @@ class CoverageObservation:
                     for b in sorted(self.branches,
                                     key=lambda b: (b.source, b.destination))]
         return {
-            "schema_version": 1,
+            "schema_version": _COVERAGE_MATRIX_SCHEMA,
             "target_file": self.target.path,
             "lines": lines,
             "branches": branches,
@@ -901,17 +961,81 @@ class CoverageObservation:
             },
         }
 
+    @classmethod
+    def from_coverage_matrix(cls, matrix: Mapping[str, Any],
+                             target: FileIdentity) -> "CoverageObservation":
+        """The observation a coverage matrix of schema 1 records, the
+        inverse of ``to_coverage_matrix``. ``target`` is the target's
+        identity, and each branch names its path. The matrix's own
+        ``target_file``, its ``summary`` and keys the reader does not know,
+        such as a consumer's stamps, are not read, and the observation has
+        no traced lines. Another schema version, a missing or non-list
+        ``lines`` or ``branches`` and a malformed entry are refused with
+        ``InvalidRequest`` naming the field."""
+        if not isinstance(target, FileIdentity):
+            raise InvalidRequest("target", "must be the target's FileIdentity")
+        if not isinstance(matrix, Mapping):
+            raise InvalidRequest("matrix", "must be a coverage matrix")
+        version = matrix.get("schema_version")
+        if type(version) is not int or version != _COVERAGE_MATRIX_SCHEMA:
+            raise InvalidRequest("schema_version", f"is {version!r}, and this reader reads "
+                                 f"schema version {_COVERAGE_MATRIX_SCHEMA}")
+        for name in ("lines", "branches"):
+            if not isinstance(matrix.get(name), list):
+                raise InvalidRequest(name, "must be a list")
+        statements, covered, branches, taken = [], [], [], []
+        for entry in matrix["lines"]:
+            (number,), hit = _matrix_entry(entry, "lines", ("line",), ("covered", "missing"))
+            statements.append(number)
+            if hit:
+                covered.append(number)
+        for entry in matrix["branches"]:
+            ends, hit = _matrix_entry(entry, "branches", ("from", "to"), ("taken", "missing"))
+            branches.append(BranchItem(target.path, *ends))
+            if hit:
+                taken.append(branches[-1])
+        return cls(target=target, statements=tuple(statements), covered=tuple(covered),
+                   branches=tuple(branches), taken=tuple(taken))
+
+    def excluding(self, excluded: "ExcludedItems") -> "RemainingCoverage":
+        """The observation over the remaining items, and the excluded items
+        it reached. It leaves out each excluded line it did not cover, each
+        excluded branch it did not take, each branch that leaves such a line,
+        and for each count it did not reach that many untaken branches of
+        its line, the highest ordinals first. A count works on its line's
+        branches that remain after the exact ones, and its number drops by
+        the untaken exact items of its line, at least 0 and at most the
+        branches left: it is reached when the observation covered a line it
+        enters, or took more of them than the count leaves. Excluded items the observation
+        does not list are ignored. It reads the target, the outcome, the
+        lines and the branches, never a rule or a certainty, so a consumer's
+        own items apply as listed ones do."""
+        from langadapter.exclusions import RemainingCoverage
+
+        _require_listing(excluded, self.target.path)
+        covered, taken = set(self.covered), set(self.taken)
+        dead = {item.line for item in excluded.lines} - covered
+        exact = {item.branch for item in excluded.branches}
+        marked = {b for b in self.branches if b in exact and b not in taken}
+        gone = {b for b in self.branches if b.source in dead} | marked
+        reached = [item for item in excluded.lines if item.line in covered]
+        for item in excluded.branches:
+            if item.branch in taken or (item.branch is None and _count_reached(
+                    self.branches, item, covered, taken, gone, marked)):
+                reached.append(item)
+        return RemainingCoverage(_without(self, dead, gone), tuple(reached))
+
 
 @dataclass(frozen=True)
 class SideEffects:
-    """What a run did beyond executing the suite: the ``instrument`` that ran
-    with it and where it came from (``instrument_source``: ``plugin``, loaded
-    from the adapter's own directory, or ``suite``, the suite's setup file
-    carrying it), the files it wrote into the suite's root, by name
-    (``files_written``), the files it removed, relative to the project root
-    (``files_removed``), whether the leak record was taken (``leak_record``),
-    the session seed of a run as delivered, whether the order was reversed
-    and whether the run wrote the per-test timeout journal."""
+    """What a run did beyond executing the suite: the files it wrote into
+    the suite's root, by name (``files_written``), the files it removed,
+    relative to the project root (``files_removed``), whether the leak record
+    was taken (``leak_record``), the session seed of a run as delivered,
+    whether the order was reversed and whether the run wrote the per-test
+    timeout journal. ``instrument`` and ``instrument_source`` name an
+    instrument that ran with the suite and where it came from. The adapters
+    of this library set neither."""
 
     instrument: Optional[InstrumentIdentity] = None
     instrument_source: Optional[str] = None
@@ -925,9 +1049,8 @@ class SideEffects:
 
 @dataclass(frozen=True)
 class Leak:
-    """A test that left shared state changed, as the leak record (the
-    instrument's, or without it the read-only observer's) found it once the
-    test's own fixtures were torn down: the names of the module under test
+    """A test that left shared state changed, as the leak record found it
+    once the test's own fixtures were torn down: the names of the module under test
     it added, rebound to another
     object and removed (names that begin and end with a double underscore
     left out), and the xarray options and numpy error and print settings it
@@ -963,10 +1086,11 @@ class RunDiagnostic:
       whole programs then holds one more such diagnostic for each test
       whose own counts gcovr refuses, with ``test`` and that test's
       message.
-    - ``compile_error``: a C test file did not compile or link, and the run
-      is ``collection_failed``. ``message`` is the step that failed, such
-      as "the test file test_calc.c does not compile". The compiler's or
-      linker's error lines are the run's ``reason_detail``.
+    - ``compile_error``: a C test file or the target did not compile or
+      link, and the run is ``collection_failed``. ``message`` is the step
+      that failed, such as "the test file test_calc.c does not compile" or
+      "the target src/calc.c does not compile with its build's flags". The
+      compiler's or linker's error lines are the run's ``reason_detail``.
 
     ``test`` is absent when attribution is unavailable. ``native_test``
     retains the tool's original attribution without claiming a matched test.
@@ -996,8 +1120,8 @@ class SuiteRun:
     shows the reason with some or all of them. ``coverage`` is absent when
     not requested or not measured. ``leaks`` holds the tests the leak record
     names, in the order they finished. It is absent when the record was not
-    requested or could not be taken (the suite's own instrument does not
-    record leaks, or the run ended before loading it). ``active_at_end`` is
+    requested or could not be taken (the run ended before loading the
+    observer). ``active_at_end`` is
     the test the timeout journal shows running when the run ended before
     that test finished, as on a timeout or a crash: an observation, not
     proof that this test alone ends the run. It is absent without the
@@ -1274,8 +1398,8 @@ class BenchmarkRequest:
 
     - ``runner_options``: the language's own options (for Python,
       ``PytestOptions``).
-    - ``module_under_test``: the module that an instrument carried by a
-      setup file of the suite restores before each test.
+    - ``module_under_test``: the module under test, which a run in a
+      prepared copy checks the tests import from the copy.
     - ``isolation_config``: copies the project's test configuration into
       the suite root and uses it from there.
     - ``remove_created_files``: before the repetitions, removes the files

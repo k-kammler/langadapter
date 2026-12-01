@@ -9,7 +9,10 @@ heading carries the table's title, and renders docs/reference/hooks.md from
 every record. The check messages, the scaffold and the tutorials read the
 same table, so the texts cannot drift apart. It renders
 docs/reference/cli.md from ``langadapter.cli.parser``, the parser of the
-``langadapter`` command. After changing the table or the command line,
+``langadapter`` command. In the pages of ``MAC_PAGES`` it fills each region
+between ``<!-- mac-releases -->`` and ``<!-- /mac-releases -->`` with the
+macOS releases the toolchain recipe's Mac parts are verified for, from the
+recipe's list. After changing the table, the command line or that list,
 rewrite the pages with
 
     python tools/guide_pages.py
@@ -29,6 +32,10 @@ GUIDE_PAGE = ROOT / "docs" / "extending" / "add-a-language.md"
 REFERENCE_PAGE = ROOT / "docs" / "reference" / "hooks.md"
 COMMANDS_PAGE = ROOT / "docs" / "reference" / "cli.md"
 GUIDE_NAME = "add-a-language.md"
+#: The pages that name the macOS releases of the toolchain recipe's Mac parts.
+MAC_PAGES = (ROOT / "docs" / "guide" / "toolchains.md", ROOT / "docs" / "guide" / "c.md",
+             ROOT / "docs" / "reference" / "tested-environments.md")
+_MAC_REGION = re.compile(r"<!-- mac-releases -->.*?<!-- /mac-releases -->", re.S)
 
 _REGION = re.compile(r"(<!-- table:(?P<anchor>[a-z0-9-]+) -->\n)(?P<body>.*?)"
                      r"(<!-- /table:(?P=anchor) -->)", re.S)
@@ -438,13 +445,25 @@ def table_records() -> List:
     return families + list(hooks.table())
 
 
+def render_mac_releases(text: str, releases: Sequence[str]) -> str:
+    """``text`` with each mac-releases region naming ``releases``, the
+    recipe's system names such as ``macos-26``, as macOS 26 and 27."""
+    from langadapter._words import listed
+
+    words = "macOS " + listed([release.split("-", 1)[1] for release in releases])
+    return _MAC_REGION.sub(f"<!-- mac-releases -->{words}<!-- /mac-releases -->", text)
+
+
 def main(argv: Sequence[str]) -> int:
     from langadapter.cli import parser
+    from langadapter.toolchains import _MAC_RELEASES
 
     records = table_records()
     pages = {GUIDE_PAGE: rewrite_guide(GUIDE_PAGE.read_text(encoding="utf-8"), records),
              REFERENCE_PAGE: render_reference(records),
              COMMANDS_PAGE: render_commands(parser())}
+    pages.update({page: render_mac_releases(page.read_text(encoding="utf-8"), _MAC_RELEASES)
+                  for page in MAC_PAGES})
     if "--check" in argv:
         stale = [path.relative_to(ROOT).as_posix() for path, text in pages.items()
                  if not path.is_file() or path.read_text(encoding="utf-8") != text]

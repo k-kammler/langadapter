@@ -6,7 +6,8 @@ A part is a POSIX shell file ``<language>.<system>.sh`` in this directory, or
 an entry of a loaded extension's ``langadapter_toolchain`` mapping from a
 system name to the part's text. The command finds a part by its language and
 its system, so a new language or a new system adds a part and changes nothing
-here. A part takes the install directory, the Python the command runs in and
+here. On a Mac of a release in ``_MAC_RELEASES`` the file is
+``<language>.macos.sh``, one part for every release of that list. A part takes the install directory, the Python the command runs in and
 the extension item its check loads, installs below the directory, writes
 ``<language>.env`` there and ends with ``langadapter check`` on an example it
 wrote, run by that Python as ``"$PYTHON" -m langadapter.cli check``. Its header
@@ -15,12 +16,15 @@ lines ``# download <kind>: <text>`` name its downloads.
 from __future__ import annotations
 
 import os
+import platform
 import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
+
+from langadapter._words import listed
 
 #: The built-in parts' directory.
 _PARTS = Path(__file__).parent
@@ -30,6 +34,13 @@ _OS_RELEASE = Path("/etc/os-release")
 _GUIDE = "https://k-kammler.github.io/langadapter/guide/toolchains/"
 #: The start of a header line that names a download.
 _DOWNLOAD = "# download "
+#: The macOS releases the parts for a Mac (``<language>.macos.sh``) are
+#: verified for, and the only place that names them: the refusal of another
+#: release and the guide pages read this list. A release that needs another
+#: recipe is a change of the recipe, never a version check inside a part.
+_MAC_RELEASES = ("macos-26", "macos-27")
+#: The sentence of a refusal on a Mac that names those releases.
+_VERIFIED = f"The parts for a Mac are verified for {listed(_MAC_RELEASES)}. "
 #: The characters an install directory may not hold, by their names: a part
 #: writes the directory into the environment file, which a shell sources, and
 #: into its PATH line, which a colon splits.
@@ -48,7 +59,12 @@ def _default_directory() -> Path:
 
 def _current_system() -> Optional[str]:
     """``<ID>-<VERSION_ID>`` of the running system, such as ``ubuntu-24.04``,
-    or None when ``_OS_RELEASE`` is missing or names not both."""
+    or on a Mac ``macos-<major>`` from its product version, such as
+    ``macos-26``. None when ``_OS_RELEASE`` is missing or names not both, or a
+    Mac's version cannot be read."""
+    if sys.platform == "darwin":
+        version = platform.mac_ver()[0]
+        return f"macos-{version.split('.')[0]}" if version else None
     try:
         text = _OS_RELEASE.read_text(encoding="utf-8")
     except OSError:
@@ -63,7 +79,7 @@ def _parts(system: str, extensions: Sequence[Any] = ()) -> Dict[str, _Part]:
     joined into a path, so a system that names a directory, such as ../x,
     names no part."""
     found = {}
-    suffix = f".{system}.sh"
+    suffix = ".macos.sh" if system in _MAC_RELEASES else f".{system}.sh"
     for path in sorted(_PARTS.iterdir()):
         if path.name.endswith(suffix) and len(path.name) > len(suffix) and path.is_file():
             found[path.name[:-len(suffix)]] = ("built in", path.read_text(encoding="utf-8"), "")
@@ -93,21 +109,32 @@ def _run_part(part: _Part, into: Path) -> int:
                                extension]).returncode
 
 
+def _no_system() -> str:
+    """Why the command finds no parts on a system ``_current_system`` cannot
+    name."""
+    if sys.platform == "darwin":
+        return ("the product version of this Mac could not be read, and a Mac's parts are "
+                f"found by it. {_VERIFIED}The guide lists the steps: {_GUIDE}")
+    if not sys.platform.startswith("linux"):
+        here = {"win32": "Windows"}.get(sys.platform, sys.platform)
+        return (f"this system is {here}, and the parts run on Ubuntu 24.04, also in WSL. "
+                "Run the command there, or install the tools by hand as the guide's section "
+                f"Windows and macOS says: {_GUIDE}#windows-and-macos")
+    return (f"{_OS_RELEASE.as_posix()} names no ID and VERSION_ID here. The guide lists the "
+            f"steps: {_GUIDE}")
+
+
 def _refusal(system: Optional[str], found: Dict[str, _Part], names: Sequence[str],
              into: Optional[Path]) -> Optional[str]:
     """Why the command cannot run these parts, or None. ``into`` is None for
     a listing, which installs nothing."""
-    if system is None and not sys.platform.startswith("linux"):
-        here = {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, sys.platform)
-        return (f"this system is {here}, and the parts run on Ubuntu 24.04, also in WSL. "
-                "Run the command there, or install the tools by hand as the guide's section "
-                f"Windows and macOS says: {_GUIDE}#windows-and-macos")
     if system is None:
-        return (f"{_OS_RELEASE.as_posix()} names no ID and VERSION_ID here. The guide lists the "
-                f"steps: {_GUIDE}")
+        return _no_system()
     missing = [name for name in names if name not in found] or ([] if names else ["any language"])
     if missing:
-        return f"no part for {', '.join(missing)} on {system}. The guide lists the steps: {_GUIDE}"
+        mac = _VERIFIED if system.startswith("macos-") else ""
+        return (f"no part for {', '.join(missing)} on {system}. {mac}The guide lists the steps: "
+                f"{_GUIDE}")
     # A part writes the directory as its shell's pwd names it, which holds
     # no drive such as C:.
     written = "" if into is None else into.as_posix()[len(into.drive):]

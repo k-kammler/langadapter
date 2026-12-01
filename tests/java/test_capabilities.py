@@ -132,6 +132,40 @@ def test_a_build_tool_that_needs_a_newer_java_runs_on_the_build_jdk(
     assert "names no JDK" in bad.capabilities().reason
 
 
+@pytest.mark.parametrize("interpreter", [
+    None, lb.Interpreter(provisioning=lb.ProvisioningRequest("21"))])
+def test_a_context_without_a_jdk_reads_none_and_names_what_to_select(
+        tmp_path, monkeypatch, interpreter):
+    """A context that names no JDK, without an interpreter or with a
+    requested version, reads no JDK. Its mutation session, probe, report,
+    project and operator catalogue read missing setup with what to select,
+    its facts have no runtime, and the toolchain identity refuses the
+    request with that reason."""
+    from langadapter.java import _env
+
+    def no_read(*args, **kwargs):
+        raise AssertionError("a context without a JDK read one")
+
+    monkeypatch.setattr(_env, "read", no_read)
+    monkeypatch.setattr(_env, "read_in_container", no_read)
+    (tmp_path / "pom.xml").write_text("<project/>\n", encoding="ascii")
+    adapter = lb.create("java", lb.ProjectContext(str(tmp_path), interpreter))
+    reason = ("the context names no JDK: select the JDK's home directory or the full "
+              "path of its bin/java")
+    session = adapter.open_mutation_session("pit")
+    assert (session.outcome, session.reason, session.workers_started) == (
+        lb.Outcome.MISSING_SETUP, reason, 0)
+    session.close()
+    for report in (adapter.probe_capabilities(), adapter.capabilities(), adapter.project(),
+                   adapter.mutation_operators()):
+        assert (report.outcome, report.reason) == (lb.Outcome.MISSING_SETUP, reason)
+    assert adapter.runtime_version() is None
+    assert adapter.language_facts().runtime_version is None
+    with pytest.raises(lb.InvalidRequest, match="names no JDK: select") as refused:
+        adapter.toolchain_identity()
+    assert refused.value.field == "interpreter"
+
+
 def test_a_refused_operation_gives_the_context_s_issue(tmp_path):
     """A context the Java adapter cannot run (a test framework override)
     refuses each operation with the issue the operation report names, not

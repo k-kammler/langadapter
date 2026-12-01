@@ -19,8 +19,8 @@ from langadapter.mutation import (
 from langadapter.suites import Suite
 
 #: A version-2 matrix with every earlier word: each status, a timeout the
-#: journal attributed, a derived row of the rule "invalid" and a per-suite
-#: verdict "not_measured".
+#: journal attributed and a per-suite verdict "not_measured". Its row "n"
+#: was stored with a derived status and rule, which no reader reads.
 VERSION_2 = {
     "schema_version": 2,
     "target_file": "calc.py",
@@ -51,7 +51,7 @@ def test_a_version_2_matrix_reads_in_the_version_3_words():
     assert [row["status"] for row in upgraded["mutants"]] == [
         "killed", "killed", "timeout", "non_viable", "survived", "untested"]
     assert rows["a"]["pre_attribution_status"] == "timeout"
-    assert rows["n"]["derived"] == {"measured_status": "non_viable", "rule": "non_viable"}
+    assert rows["n"]["derived"] == {"measured_status": "ok_suspicious", "rule": "invalid"}
     assert rows["s"]["suite_verdicts"]["one"]["verdict"] == "untested"
     assert rows["s"]["suite_verdicts"]["two"]["verdict"] == "survived"
     assert upgraded["summary"] == {"total": 6, "detected": 4, "survived": 1, "timeout": 1,
@@ -88,12 +88,16 @@ def test_every_reader_reads_a_version_2_matrix_as_its_upgrade():
         assert km.unattributed_kill_fraction(stored) == 0.0
         assert km.survivors_from_matrix(stored) == [{"id": "s", "line": 5, "diff": None}]
         assert km.has_operators(stored) is False
-        restricted = km.restrict_kill_matrix(stored, kept_killed_ids={"k"}, kept_lines={3})
-        assert restricted["schema_version"] == 3
-        assert {row["id"]: row["status"] for row in restricted["mutants"]} == {
-            "k": "killed", "a": "survived", "t": "timeout", "n": "non_viable",
-            "s": "survived", "u": "untested"}
-        assert restricted["summary"]["detected"] == 3
+
+
+def test_a_stored_resolution_is_kept_as_stored_and_not_read():
+    """A matrix stored with a resolution record, here of the method
+    "reused", reads as its rows say, and the upgrade keeps the record."""
+    record = {"requested": "measure", "method": "reused"}
+    stored = dict(copy.deepcopy(VERSION_2), resolution=record)
+    assert km.upgrade_kill_matrix(stored)["resolution"] == record
+    assert km.killed_ids(stored) == {"k", "a", "t", "n"}
+    assert km.matrix_score_percent(stored) == pytest.approx(400 / 6)
 
 
 def test_refresh_summary_upgrades_a_version_2_matrix_in_place():
@@ -139,10 +143,6 @@ def test_a_non_viable_mutant_takes_its_own_subcategory_and_verdict():
     run = _run(non_viable)
 
     assert km._verdict_of(run.mutants[0]) == km.SuiteVerdict("non_viable")
-    assert km.RULE_NON_VIABLE == "non_viable"
-    assert km.derivation_rule(dict(run.mutants[0].row), set(), lambda line: False) == (
-        km.RULE_NON_VIABLE)
-    assert km.killed_under(dict(run.mutants[0].row), set(), lambda line: False)
 
 
 #: The C source of the two Mull mutants below.
@@ -189,7 +189,7 @@ def _c_matrix(tmp_path):
         origin=SimpleNamespace(mutants=(unloaded, crashed), extension=tmp_path / "_calc.so",
                                run_s=1.0))
     verdicts = {0: c_mutation._extension_verdict(measurement, unloaded, harness),
-                1: c_mutation._Crashes().verdict(False)}
+                1: c_mutation._Crashes().verdict()}
     return c_mutation._mutation_run(measurement, verdicts, None, {}, 60).to_kill_matrix()
 
 
@@ -209,20 +209,14 @@ def _as_version_2(matrix):
 def test_a_c_mutant_whose_extension_did_not_load_reads_as_non_viable(tmp_path):
     """Version 2 recorded a mutant under which Mull's extension did not load
     as killed. Its upgrade is what the Mull engine writes now: non_viable,
-    still detected, with the summary's counts, also in a derived row. A
-    crashed C mutant and Cosmic Ray's and PIT's kills without a named test
-    stay killed."""
+    still detected, with the summary's counts. A crashed C mutant and
+    Cosmic Ray's and PIT's kills without a named test stay killed."""
     written = _c_matrix(tmp_path)
     assert [(row["native_status"], row["status"]) for row in written["mutants"]] == [
         ("load_error", "non_viable"), ("crashed", "killed")]
     stored = _as_version_2(written)
     assert km.upgrade_kill_matrix(stored) == written
     assert km.refresh_summary(copy.deepcopy(stored)) == km.refresh_summary(copy.deepcopy(written))
-    derived = km.restrict_kill_matrix(written, kept_killed_ids=set())
-    stored_derived = _as_version_2(derived)
-    for row in stored_derived["mutants"]:
-        row["derived"] = {"measured_status": "ok_killed", "rule": "without_named_test"}
-    assert km.upgrade_kill_matrix(stored_derived) == derived
     assert km.killed_ids(stored) == km.killed_ids(written) == {"cxx_eq_to_ne:2:17:2:19",
                                                                "cxx_add_to_sub:5:14:5:15"}
     for other in OTHER_ENGINES:

@@ -915,8 +915,8 @@ returns nothing for each:
   operation that runs a command then reports it as missing setup.
 - `operation_context_issue(name)` says why the operation `name` cannot run
   in this context, in place of "operation is not implemented". A source
-  read, such as `sources.stage_pool`, then answers unsupported with the
-  same reason.
+  read, such as `sources.imports`, then answers unsupported with the same
+  reason.
 - `operation_readiness(name, report)` gives the operation's readiness from
   the probed `CapabilityReport`, as a `Capability` named like the operation,
   or None when the probe did not check it.
@@ -1456,10 +1456,10 @@ class MySession(MutationSession):
                 request.catalogue.operators or ()) - {"swap"}:
             raise la.InvalidRequest("catalogue", "myswap offers the operator swap only")
         root = Path(self.adapter.context.root).resolve()
-        # The target as the caller gave it: confine it to the project before any write.
+        # The target as the caller gave it, inside the project: refuse a missing one.
         full = (root / request.target).resolve()
-        if not full.is_relative_to(root) or not full.is_file():
-            raise la.InvalidRequest("target", f"{request.target} is no file inside the project")
+        if not full.is_file():
+            raise la.InvalidRequest("target", f"{request.target} is no file of the project")
         target = full.relative_to(root)
         wall_s = request.wall_clock_limit_s or 3600
         deadline = time.monotonic() + wall_s
@@ -1530,11 +1530,12 @@ class MyAdapter(la.LangAdapter):
         return MySession(self, workers)
 ```
 
-LangAdapter hands the request's `target` on as the caller gave it, relative
-to the project's root or absolute, so an engine confines it. The example
-resolves it against the root and refuses one that is missing or lies
-outside the root, naming it as the caller wrote it, before it writes
-anything. It then works on the path relative to the root, which
+LangAdapter refuses a request whose `target` lies outside the project with
+`InvalidRequest` before the session's `measure` sees it. Any other target
+reaches `measure` as the caller gave it, relative to the project's root or
+absolute. The example resolves it against the root and refuses one that is
+missing, naming it as the caller wrote it, before it writes anything. It
+then works on the path relative to the root, which
 `target_file` reports. The wall clock bounds the whole run, the check of the
 unchanged suite included, and each mutant's run takes the smaller of its
 own limit and the time left. `timeout_journal` is None unless the caller
@@ -1758,7 +1759,7 @@ mutation_evidence_granularity = ("aggregate", "per_mutant", "per_test")
 
 `kill_tokens` (hook)
 
-**What:** Turn a stored kill matrix's named killers into each test's kill tokens, and a pool's kills into the tokens of its suites' tests.
+**What:** Turn a stored kill matrix's named killers into each test's kill tokens, and the kills of several suites into the tokens of each suite's tests.
 
 **Write:**
 
@@ -1769,7 +1770,7 @@ def pool_kills(self, kill_matrix, file_to_index, test_ids_by_index) -> dict:
     ...
 ```
 
-**It makes possible:** reductions and pools that keep every kill
+**It makes possible:** reductions that keep every kill
 
 **Default:** the killing tests each row records (Mutant.killing_tests)
 
@@ -1782,10 +1783,10 @@ def pool_kills(self, kill_matrix, file_to_index, test_ids_by_index) -> dict:
 `per_test` the tests that kill each mutant. `kill_tokens(kill_matrix,
 test_ids)` takes the tests' ids as `test_id_text` writes them, not `TestId`
 objects, and returns each test's kill tokens (`K:<mutant id>`) with the
-killers that match no test. `pool_kills` does the same for a pooled suite,
-by suite. Both have defaults that read `Mutant.killing_tests`. Add
-`per_test_kill_attribution` to your capability report once each killed
-mutant names its tests.
+killers that match no test. `pool_kills` does the same for the tests of
+several suites, by suite. Both have defaults that read
+`Mutant.killing_tests`. Add `per_test_kill_attribution` to your capability
+report once each killed mutant names its tests.
 
 ## Turning your tools' reports into results
 
@@ -2222,7 +2223,7 @@ def merge_sources(self, first: str, second: str, *, separator: str) -> SourceRes
     ...
 ```
 
-**The check counts these names as the hook's:** `merge_sources`, `resolve_collisions`, [`collision_resolution`](https://k-kammler.github.io/langadapter/reference/core/#langadapter.LangAdapter.collision_resolution), [`collision_dependents`](https://k-kammler.github.io/langadapter/reference/core/#langadapter.LangAdapter.collision_dependents), `merge_collisions`, `normalize_bindings`, `normalize_shadowed` and `stage_pool`
+**The check counts these names as the hook's:** `merge_sources`, `resolve_collisions`, [`collision_resolution`](https://k-kammler.github.io/langadapter/reference/core/#langadapter.LangAdapter.collision_resolution), [`collision_dependents`](https://k-kammler.github.io/langadapter/reference/core/#langadapter.LangAdapter.collision_dependents), `merge_collisions`, `normalize_bindings` and `normalize_shadowed`
 
 **It makes possible:** one suite from several
 
@@ -2295,8 +2296,6 @@ guide may leave out. Each then answers `unsupported`:
   a later one hides: Testuary does not call them.
 - `sources.normalize_bindings(source)`, a `SuiteNormalization`: Testuary
   then keeps each source as it is.
-- `sources.stage_pool(members, setup=...)`, a `StagedPool`: Testuary's
-  starter phase end then measures each starter suite on its own.
 - `sources.screen_source(source, target)`, review-only signals as a
   `PolicyReport`: Testuary then reports none.
 
@@ -3136,6 +3135,44 @@ whose `profiler`, `profiler_version` and `kind` name the tool and how it
 measures. [Suite profiles](../guide/timing.md#suite-profiles) says which
 runs list functions.
 
+## List excluded items {#excluded-items}
+
+<!-- table:excluded-items -->
+**It makes possible:** the lines, branches and mutants of a target that no execution reaches, or that compile to the original, each with the rule that excludes it
+
+**Useful for:** coverage and mutation values over the items a suite can reach
+
+`excluded_items` (hook)
+
+**What:** List a target's lines, branches and mutants that no execution reaches or that compile to the original, each with the rule that excludes it and its certainty, without running a test.
+
+**Write:**
+
+```python
+def excluded_items(self, request):
+    ...
+```
+
+**It makes possible:** values over the items a suite can reach
+
+**Default:** no listing of excluded items
+
+**Test it:** A statement after a return in the example's source is listed as excluded.
+
+<!-- /table:excluded-items -->
+
+Return `ExcludedItems` for the request's target, with its path from the
+project root: the excluded lines and branches, and with an engine the
+excluded mutants of each requested catalogue. Name each item with its rule
+and certainty: `proven` for a rule that is never wrong for the language
+and the run's settings, `likely` otherwise. Give a line as coverage
+observations list it. Give a branch as one `BranchItem`, or, where the
+language cannot name a line's branches before a run, as a `count` of that
+line's branches with the lines they enter. Give a mutant by the
+`MutantKey` and the `mutant_id` a measurement of its catalogue gives it.
+Run no test and measure no mutant. A tool that fails gives its outcome
+and reason with no items, never a partial result.
+
 ## The check
 
 Run the check with your language's name whenever you finish a step:
@@ -3194,7 +3231,7 @@ installed consumer's profile that cannot be read, or an adapter that cannot be
 made, and with `--example` when a hook the example ran reads failing. It
 ends with status 1 too when your adapter's `execution_setup_issue` names
 why its operations do not run on this system: a line after the language's
-says so, such as "This system: the C adapter runs on Linux only in this
+says so, such as "This system: the C adapter runs on Linux and macOS in this
 version.", and no consumer reads ready.
 Otherwise it ends with status 0, also when only a run on an example
 can confirm a hook, and

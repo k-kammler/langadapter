@@ -22,7 +22,7 @@ unless `LANGADAPTER_JAVA_TOOLS_OFFLINE` is set to 1, as
 ## Run a suite
 
 The examples are in the `examples` directory of the
-[repository](https://github.com/k-kammler/langadapter/tree/v0.1.1/examples). A pip installation also puts them in
+[repository](https://github.com/k-kammler/langadapter/tree/v0.2.0/examples). A pip installation also puts them in
 `share/doc/langadapter/examples` inside the environment, the directory that
 `python -c "import sys; print(sys.prefix)"` prints. Run the commands below
 from the directory that holds `examples`, or give the examples' full path.
@@ -179,12 +179,14 @@ prepared.close()
 ```
 
 `cancel()` returns at once. Every process started in the scope is asked to
-end now, and nothing new starts. The operation raises `OperationCancelled`,
-an interrupt and no result, after its own cleanup removed its temporary
-files. Leaving the scope after a cancel raises it too, whatever the block
-returned. Close the prepared copy afterwards as usual, inside the scope or
-after it: cleanup runs despite the cancel. One scope may be
-entered on several threads at once. A thread you start inside the block is
+end now, and nothing new starts. LangAdapter kills the processes at once on
+Windows, macOS and other POSIX systems, and on Linux it sends `SIGTERM` first
+and kills what still runs 5 seconds later. The operation raises
+`OperationCancelled`, an interrupt and no result, after its own cleanup
+removed its temporary files. Leaving the scope after a cancel raises it too,
+whatever the block returned. Close the prepared copy afterwards as usual,
+inside the scope or after it: cleanup runs despite the cancel. One scope may
+be entered on several threads at once. A thread you start inside the block is
 outside the scope unless it runs in `contextvars.copy_context()`.
 
 ## Next steps

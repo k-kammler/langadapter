@@ -25,10 +25,9 @@ A source that the library's own parser cannot read is reported, never read as
 empty. The typed source operations report `PARSE_ERROR`, `test_metrics`
 reports the source as not parsed, and the adapter methods
 `duplicate_test_names` and `order_dependent_mock_warnings` raise
-`langadapter.SourceReadError`, each naming the parser. `stage_pool` refuses a
-member whose imports cannot be read. For Python, that parser is the one of the
-Python the library runs on. When the project's Python is newer, the setup
-check adds a note, and a reading error names both versions.
+`langadapter.SourceReadError`, each naming the parser. For Python, that parser
+is the one of the Python the library runs on. When the project's Python is
+newer, the setup check adds a note, and a reading error names both versions.
 
 For Python, a test is what pytest's default collection finds: a module-level
 function whose name starts with `test`, and such a method of a module-level
@@ -65,64 +64,6 @@ and the parser that read the sources, or with the status
 `infrastructure_failure`, `timeout` or `missing_setup` and a reason. Any other
 answer is refused.
 
-## Pooled suites
-
-`stage_pool(members, setup=...)` stages the test files of several suites as
-one pooled suite, so one run measures all of them. Each `PoolMember` names
-its suite's slot (letters, digits and underscores), the file's path as the
-suite's own standalone run stages it, and its text. `setup` lists the setup
-files every suite shares, as (path, text) pairs, staged once and unchanged.
-The observation's value is a `StagedPool`:
-
-```python
-from langadapter.sources import PoolMember
-
-pool = adapter.sources.stage_pool((
-    PoolMember("suite_000", "test_candidate.py", first_source),
-    PoolMember("suite_001", "test_candidate.py", second_source),
-), setup=(("conftest.py", conftest_text),)).value
-suite = pool.write(empty_dir)
-```
-
-A Python file keeps its text and gets the slot in its name
-(`test_candidate_suite_000.py`), since pytest imports two files of one name
-as one module. A Java file's top-level types get the slot in their names,
-with every use of them in that suite's files, and the file takes its public
-class's new name (`CalcTest_suite_000.java`), since two suites usually
-declare the same test class. Names in string literals and in package and
-import declarations stay as they are. The rename is the one the Java merge
-repair applies, and `langadapter.java.source_analysis.rename_class`
-applies it to one source: a type's uses include the qualifier of a method
-or constructor reference (`Helper::new`), while method names, annotation
-element names and labels keep their text. A source that also declares a
-method, a variable, a parameter, a field or an annotation element named
-like the type cannot be renamed safely, and the observation says which.
-
-`pool.original_test(test)` returns the slot of a pooled run's test and the
-test as the suite's standalone run identifies it. `pool.slot_of_killer` and
-`pool.original_text` do the same for a killer as the engine printed it.
-Each `StagedFile` keeps its staged text, its hash and the renamed types.
-Its `self_references` lists where the file refers to its own module or
-class name in a way the staged name can change at run time: the name in a
-string, the name or file read at run time, or an import of its own class.
-A Python file also lists the name of another of its suite's modules in a
-string, as for `importlib`. Such a suite's verdicts in the pool may differ
-for that reason alone.
-`pool.derive(kill_matrix, slot, covered_lines=...)` derives a suite's kill
-matrix from the pooled run's saved matrix, by the rule
-[Mutation sessions](mutation-sessions.md#measured-and-derived-results)
-describes, and `pool.killed_by` lists the mutants the suite's tests killed
-there.
-
-A pool that cannot be staged is an observation with a reason: a Java file
-that does not parse (`parse_error`), one not named for its public class or
-whose types cannot be renamed safely, a Python file that imports another
-file of its own suite, whose module the pool renames, or names that would
-still collide (`unsupported`). A pooled run is not a standalone run of each
-suite: a test that depends on another suite's tests, on their order, on the
-process they share or on its own file or class name can give another
-verdict in the pool.
-
 ## Static analysis
 
 `langadapter.python.source_analysis` provides normalization, collision
@@ -140,6 +81,14 @@ Read-only skeletons, fingerprints, imports and structural metrics start no
 tools. Source that does not parse has unknown structural metrics.
 `count_code_lines` counts code lines as `nloc` does, with lizard, which also
 accepts incomplete source. It is not a count of coverage statements.
+
+`langadapter.java.source_analysis.rename_class` renames a type in one Java
+source, as the Java merge repair does. A type's uses include the qualifier
+of a method or constructor reference (`Helper::new`). Names in string
+literals and in package and import declarations, method names, annotation
+element names and labels keep their text. A source that also declares a
+method, a variable, a parameter, a field or an annotation element named
+like the type cannot be renamed safely, and the observation says which.
 
 ## Metrics
 

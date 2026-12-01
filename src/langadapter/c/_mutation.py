@@ -43,6 +43,7 @@ import contextlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import warnings
@@ -61,8 +62,8 @@ from langadapter.mutation import (
     BY_FAILING_TEST, BY_TIMEOUT, FAILED_INITIALIZATION, FAILED_INSTRUMENT_CHECK, FROM_DEFAULT,
     FROM_REQUEST, KILLED_STATUS, NON_VIABLE, NON_VIABLE_STATUS, SURVIVED, SURVIVED_STATUS,
     TIMEOUT_STATUS, UNTESTED, UNTESTED_MUTANTS_IN_CATALOGUE, UNTESTED_STATUS,
-    WITHOUT_NAMED_TEST, Classification,
-    EffectiveSetting, Mutant, MutationClass, MutationIdentity, MutationRequest, MutationRun,
+    WITHOUT_NAMED_TEST, Catalogue, Classification,
+    EffectiveSetting, Mutant, MutantKey, MutationClass, MutationIdentity, MutationRequest, MutationRun,
     MutationSession, TimeoutRule, _DEFAULT_ATTRIBUTION, _DEFAULT_TIMEOUT_RULE,
     _DEFAULT_WALL_CLOCK_LIMIT_S, _chosen, _common_settings, mutant_key, refresh_summary,
 )
@@ -98,7 +99,7 @@ class CMutationSession(MutationSession):
 
     def _validate_request(self, request: MutationRequest) -> None:
         request.validate()
-        operators(request)
+        operators(request.catalogue)
         if request.timeout_journal and not self.adapter._extension_mode:
             raise InvalidRequest("timeout_journal", "the C engine keeps no journal for C "
                                  "tests: each test of a mutant runs in its own process and "
@@ -115,11 +116,10 @@ class CMutationSession(MutationSession):
         pass
 
 
-def operators(request: MutationRequest) -> Tuple[str, ...]:
-    """The operators the request's catalogue selects: Mull's default group
-    for the full catalogue, a named set (``default``, ``all``), or a list of
-    Mull's operators."""
-    catalogue = request.catalogue
+def operators(catalogue: Catalogue) -> Tuple[str, ...]:
+    """The operators ``catalogue`` selects: Mull's default group for the full
+    catalogue, a named set (``default``, ``all``), or a list of Mull's
+    operators."""
     if catalogue.kind == "full":
         return _mull.DEFAULT
     if catalogue.kind == "named":
@@ -147,7 +147,7 @@ def settings(request: MutationRequest, workers: int, timeout_s: int,
     else:
         per_mutant = EffectiveSetting(timeout_s, FROM_DEFAULT,
                                       _DEFAULT_TIMEOUT_RULE.inputs(passing_suite_s))
-    return _common_settings(request, operators(request), per_mutant,
+    return _common_settings(request, operators(request.catalogue), per_mutant,
                             _chosen(request.workers, workers), extension,
                             after={"mull_build": EffectiveSetting(build, FROM_DEFAULT)})
 
@@ -186,6 +186,12 @@ class _MullMutant:
         text = [f"--- a/{path}", f"+++ b/{path}", f"@@ -{first} +{second} @@"]
         text += [f"-{line}" for line in old] + [f"+{line}" for line in new]
         return "\n".join(text) + "\n"
+
+    def key(self, data: bytes, target: str) -> MutantKey:
+        """The mutant's key in the target ``target`` whose bytes are
+        ``data``, its diff included."""
+        return mutant_key(target, self.operator, self.occurrence, self.line, self.column,
+                          self.diff(data, target))
 
 
 #: The reason of the incomplete stamp of a run the wall clock cut.
@@ -338,12 +344,24 @@ class _Measurement:
     unsupervised: List[str] = field(default_factory=list)
     unfinished: List[str] = field(default_factory=list)
 
+    def run_test(self, argv: Sequence[str], **options: Any):
+        """The adapter's run of a C test process (``_run_test``), whose
+        timeout's command is settled first when it may still run
+        (``_settled``): the test runner then finds it disposed of, and the
+        test timed out. A command not settled by the run's deadline stays
+        unresolved, and the runner raises the timeout."""
+        try:
+            return self.adapter._run_test(argv, **options)
+        except subprocess.TimeoutExpired as expired:
+            _settled(expired, self.deadline)
+            raise
+
 
 def measure_mutants(adapter, request: MutationRequest, workers: int) -> MutationRun:
     """The mutation run of ``request`` with ``workers`` mutants at once."""
     started = time.monotonic()
     target = adapter._relative_target(request.target)
-    selected = operators(request)
+    selected = operators(request.catalogue)
     tools = _tools(adapter, target)
     if isinstance(tools, MutationRun):
         return tools
@@ -466,7 +484,7 @@ def _supervised(measurement: _Measurement, mutant: _MullMutant,
                                                        UNTESTED), extra={"reason": reason})
 
 
-def _settled(error: ControlError, deadline: float) -> bool:
+def _settled(error: BaseException, deadline: float) -> bool:
     """Whether the command ``error`` left undisposed is disposed of before
     ``deadline``: its output drained again and its containment finished
     (``_process_tree.drain_output``, ``finish``), tried each second until a
@@ -591,12 +609,20 @@ def _listed(adapter, mull, holder: Path, config: Path, staged: Path, mull_dir: P
     if done.returncode != 0 or not path.is_file():
         return f"Mull's runner did not list the mutants (exit {done.returncode}): {text[-500:]}"
     files = json.loads(path.read_text(encoding="utf-8")).get("files") or {}
+    return ordered(((name, entry) for name, listed in files.items()
+                    for entry in listed.get("mutants") or ()), staged)
+
+
+def ordered(entries, staged: Path) -> Tuple[_MullMutant, ...]:
+    """The mutants of the file ``staged`` among ``entries``, pairs of a file
+    name and a record in the form of Mull's Mutation Testing Elements report
+    (``id``, ``mutatorName``, ``replacement`` and ``location``), in source
+    order, each operator's occurrences counted from 0."""
     wanted = os.path.realpath(staged)
     found = sorted(
         (entry["location"]["start"]["line"], entry["location"]["start"]["column"],
          entry["mutatorName"], entry)
-        for name, listed in files.items() if os.path.realpath(name) == wanted
-        for entry in listed.get("mutants") or ())
+        for name, entry in entries if os.path.realpath(name) == wanted)
     counts: Dict[str, int] = {}
     mutants = []
     for line, column, operator, entry in found:
@@ -678,8 +704,8 @@ def _covered_runs(measurement: _Measurement, origin_dir: Path, tests, compiled: 
             prefix = origin_dir / "counters" / f"{index}-{number}"
             env = adapter._environment(adapter._counter_variables(prefix, compiled))
             late = time.monotonic() >= deadline
-            one = adapter._runner.run_one(program, name, adapter._run_test, cwd=str(origin_dir), env=env,
-                                          timeout_s=max(1.0, deadline - time.monotonic()))
+            one = adapter._runner.run_one(program, name, measurement.run_test, cwd=str(origin_dir),
+                                          env=env, timeout_s=max(1.0, deadline - time.monotonic()))
             if one.outcome not in ("passed", "skipped"):
                 stops.append(_gcov.Stop(file, name, f": {one.message or one.outcome}", late=late))
                 continue
@@ -719,7 +745,7 @@ def _mull_suite_s(measurement: _Measurement, origin_dir: Path, programs: Dict[st
     for file, program in programs.items():
         for name in names[file]:
             one_started = time.monotonic()
-            one = adapter._runner.run_one(program, name, adapter._run_test, cwd=str(origin_dir),
+            one = adapter._runner.run_one(program, name, measurement.run_test, cwd=str(origin_dir),
                                           env=adapter._environment(),
                                           timeout_s=max(1.0, deadline - one_started))
             suite_s += time.monotonic() - one_started
@@ -841,7 +867,7 @@ def _native_verdict(measurement: _Measurement, mutant: _MullMutant, function,
             if remaining <= 0:
                 return _spent(measurement, mutant, killers, run, by_deadline)
             try:
-                one = adapter._runner.run_one(program, name, adapter._run_test,
+                one = adapter._runner.run_one(program, name, measurement.run_test,
                                               cwd=str(worker_dir), env=env, timeout_s=remaining)
             except ControlError as error:
                 # The test the process layer failed in, for ``_supervised``.
@@ -925,7 +951,7 @@ def _crash_verdict(measurement: _Measurement, mutant: _MullMutant, harness, run,
     before a crash is a killer. The test a crash ended is recorded as an
     observation, not as a killer. With attribution ``all`` the suite runs
     again without the tests that started, until it ends without a crash or
-    the per-mutant time is spent (then the row says ``killers_incomplete``)."""
+    the per-mutant time is spent."""
     crashes = _Crashes()
     while True:
         crashes.note(measurement.adapter, run, report)
@@ -943,7 +969,7 @@ def _crash_verdict(measurement: _Measurement, mutant: _MullMutant, harness, run,
         for test in run.failing_tests():
             if test not in crashes.killers:
                 crashes.killers.append(test)
-    return crashes.verdict(measurement.attribution == "all" and _crashed(run))
+    return crashes.verdict()
 
 
 @dataclass
@@ -974,18 +1000,15 @@ class _Crashes:
         self.started += [nodeid for nodeid in report.started if nodeid not in self.started]
         self.ran += len(report.finished)
 
-    def verdict(self, incomplete: bool) -> _Verdict:
+    def verdict(self) -> _Verdict:
         """Killed by the killers, else detected by the crash, with the tests the
-        crashes ended, the first signal and, when the time ran out before a
-        run without a crash, ``killers_incomplete``."""
+        crashes ended and the first signal."""
         verdict = (_killed(self.killers, self.ran) if self.killers else _Verdict(
             "crashed", Classification(KILLED_STATUS, MutationClass.DETECTED, WITHOUT_NAMED_TEST),
             tests_run=self.ran))
         verdict.extra["crashed_in"] = self.crashed_in
         if self.signals:
             verdict.extra["signal"] = self.signals[0]
-        if incomplete:
-            verdict.extra["killers_incomplete"] = True
         return verdict
 
 
@@ -1014,9 +1037,7 @@ def _cut(killers, run, by_deadline: bool) -> Optional[_Verdict]:
     none, the per-mutant timeout detects it, and when the run's wall clock
     was the bound it has no verdict and is untested."""
     if killers:
-        verdict = _killed(killers, run)
-        verdict.extra["killers_incomplete"] = True
-        return verdict
+        return _killed(killers, run)
     if by_deadline:
         return None
     return _Verdict("timeout", Classification(TIMEOUT_STATUS, MutationClass.DETECTED,
@@ -1036,8 +1057,6 @@ def _mutant(mutant: _MullMutant, verdict: Optional[_Verdict], data: bytes,
         "status": verdict.classification.status, "native_status": verdict.native,
         "killer": texts[0] if texts else None, "killers": list(texts), "diff": diff,
         "tests_run": verdict.tests_run, **verdict.extra}
-    return Mutant(key=mutant_key(target, mutant.operator, mutant.occurrence, mutant.line,
-                                 mutant.column, diff),
-                  engine_id=mutant.engine_id, test_outcome=verdict.native,
+    return Mutant(key=mutant.key(data, target), engine_id=mutant.engine_id, test_outcome=verdict.native,
                   worker_outcome=None, classification=verdict.classification, killers=texts,
                   diff=diff, row=row, killing_tests=tuple(verdict.killers))

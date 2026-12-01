@@ -16,7 +16,7 @@ command. `langadapter <command> --help` prints the same texts.
 
 ## `langadapter check` {#check}
 
-Check a language adapter: which facts and hooks it provides, in the order of the reference page Hooks and facts, or by the levels of a consumer.
+Check a language adapter: which facts and hooks it provides, in the order of the reference page Hooks and facts, or by the levels of a consumer. Its project takes LANGADAPTER\_MAVEN, LANGADAPTER\_GRADLE and LANGADAPTER\_BUILD\_JAVA\_HOME from this process's environment.
 
 | Argument | What |
 | --- | --- |

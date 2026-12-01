@@ -2,6 +2,154 @@
 
 Each release's changes, newest first.
 
+## 0.2.0
+
+Breaking release: code that uses any of the names below must change.
+Derived mutation results are removed, and every suite is measured. It
+removes:
+
+- Derivation, from `langadapter.mutation`: `MutationRun.derive_for_tests`,
+  `MutationRun.derivation`, `restrict_kill_matrix`, `derivation_rule`,
+  `killed_under`, `DerivedVerdict`, `Derivation`, `DERIVATION_ASSUMPTION`
+  and the constants `RULE_NOT_KILLED`, `RULE_NON_VIABLE`,
+  `RULE_WITHOUT_NAMED_TEST`, `RULE_KEPT_KILLER`, `RULE_COVERED_LINE`,
+  `RULE_TIMEOUT_WITHOUT_LINE` and `RULE_NO_KEPT_KILLER`. Measure a subset
+  of a suite as a suite of its own with `session.run` instead.
+- Pooled staging: the operation `adapter.sources.stage_pool`, the methods
+  `PythonAdapter.stage_pool`, `JavaAdapter.stage_pool` and
+  `CAdapter.stage_pool`, and from `langadapter.sources` `PoolMember`,
+  `StagedPool`, `StagedFile`, `check_members`, `check_setup` and
+  `unique_paths`. Measure each of several suites with `session.per_suite`
+  instead ([Per-suite verdicts](guide/mutation-sessions.md#per-suite-verdicts)).
+- The resolution record: `MutationResolution`, `resolution_of`,
+  `MutationRun.resolution`, `MutationOperations.resolution_methods` and
+  `OperationCapability.resolution_methods`, with the setup report's key
+  `resolution_methods`, since every result is measured.
+- Kill-matrix keys: a run writes no `derived` or `resolution` key on the
+  matrix and no `derived` or `killers_incomplete` key on a row.
+- The Python adapter's recognition of the determinism instrument that
+  earlier generated suites carried in their setup file. Such a setup file
+  runs as the project's own: no run names an instrument, a run as
+  delivered with a session seed accepts it, and a run loads the adapter's
+  journal and leak plugins beside it. `ObservationIdentity.instrument`,
+  `SideEffects.instrument` and `SideEffects.instrument_source` stay, and
+  no adapter of this library sets them.
+- `WarmedSuiteBenchmark.comparison`, which was always `not_assessed`.
+
+A run of the kept tests as a suite of their own measures what
+`derive_for_tests` derived:
+
+```python
+import langadapter
+from langadapter.mutation import MutationRequest
+
+kept = langadapter.Suite(suite.root, ("test_first.py",))
+with adapter.mutations.open_session("cosmic_ray") as session:
+    run = session.run(MutationRequest("calc.py", kept))
+```
+
+A kill matrix stored by an earlier version keeps its `derived`,
+`resolution` and `killers_incomplete` keys, and no reader reads them.
+
+It adds:
+
+- The test operation `adapter.tests.excluded_items`, which takes an
+  `ExcludedItemsRequest` and returns `ExcludedItems`: a target's excluded
+  lines, branches and mutants, each an `ExcludedLine`, `ExcludedBranch` or
+  `ExcludedMutant` with the rule that excludes it and its certainty,
+  without a test run. An adapter provides it through the hook
+  `excluded_items`, and without the hook the operation is unsupported.
+- `CoverageObservation.excluding`, which applies excluded lines and
+  branches to a coverage observation and returns `RemainingCoverage`: the
+  observation over the remaining items and the excluded items it reached.
+- `CoverageObservation.from_coverage_matrix`, which reads a coverage matrix
+  of schema 1 back into an observation.
+- The Python adapter lists its excluded items with the project's
+  interpreter, coverage.py and Cosmic Ray, by the rules `after_jump`,
+  `constant_branch`, `on_unreachable_line`, `compiler_equivalent`,
+  `main_guard`, `other_platform` and `not_implemented`
+  ([Excluded items](guide/excluded-items.md)).
+- The Java adapter lists its excluded items by the rule `enum_default`,
+  with the mutants from a PIT session over a suite that holds no test.
+- The C adapter lists its excluded items by the rules `after_jump`,
+  `constant_branch`, `on_unreachable_line`, `compiler_equivalent`,
+  `enum_default` and `abort_guard`, with the mutants read from the object
+  of a mutation run's compile. On macOS it reports `unsupported`.
+- C projects on macOS. The C adapter runs on Linux and macOS, and on
+  macOS it takes Homebrew's GCC: the refusal of Apple's clang names
+  `gcc-N`, and a utest.h program is line-buffered without `stdbuf`. On
+  macOS a run whose tests would get a `DYLD_` variable and a nonempty
+  `c_address_space_limit` are missing setup, and a benchmark with a
+  processor set is unsupported.
+- Python and Java projects on a Mac. A mutant's run asks for the
+  open-file limit macOS allows and keeps the normal run's `DYLD_`
+  variables, Apple's `java` launcher runs the JDK it names, and the setup
+  questions skip Apple's `python3` stub.
+- `langadapter toolchains` names a Mac `macos-<major>` and has a part per
+  language for macOS 26 and 27 on Apple silicon.
+
+This release has not run on a Mac ([Tested environments](reference/tested-environments.md#macos)).
+
+It changes:
+
+- A Java project on JUnit Platform before 1.10 (JUnit Jupiter 5.9 or
+  older) runs its tests through its platform's console launcher, which has
+  no `execute` subcommand.
+- `langadapter check` takes `LANGADAPTER_MAVEN`, `LANGADAPTER_GRADLE` and
+  `LANGADAPTER_BUILD_JAVA_HOME` from its own process, and a launcher it
+  cannot find says why.
+- A Java context that names no JDK raises no `AttributeError`: a run, the
+  capability probe and a mutation session read missing setup and say what
+  to select, and the toolchain identity refuses with that reason.
+- Without a C compiler, a run, the capability probe and the operations
+  that run commands give the setup check's reason.
+- A cancel of a supervised Linux command is written once a lease renewal
+  that holds the control writer ends, also when the renewal fails.
+- On macOS a process group that answers `EPERM` because its members have
+  ended counts as ended, not as a failed cleanup.
+- After a failed close of a Linux command whose helper had ended, the
+  helper's pipes are closed.
+- A C suite run, benchmark or per-test evidence whose target does not
+  compile with its build's flags ends as `collection_failed`, as a Python
+  target that does not import, not as `infrastructure_failure`, and a
+  suite run carries the diagnostic `compile_error`. Its reason and error
+  lines stay the same.
+- A mutation session refuses a run or a per-suite run whose target lies
+  outside the project with `InvalidRequest`, before the engine sees it, for
+  every engine.
+- A mutant's key names its file with forward slashes on Windows too, as
+  the mutant's id does. A key that an earlier version stored on Windows
+  with backslashes differs from the key of the same mutant now.
+- `ProjectSetting` refuses a kind other than `path`, `executable`, `choice`
+  and `text` with `InvalidRequest`, so an adapter declaring one does not
+  load. `langadapter check` with such an extension exits with status 2 and
+  says `langadapter check: item: FILE: InvalidRequest: kind: the kind
+  'KIND' of NAME is not path, executable, choice or text`. The conformance
+  checks name a coverage run whose coverage of the example's target holds
+  no statements.
+- A Python operation that reaches its timeout while the stopped command
+  may still run raises that timeout, which names the command, in place of
+  a `timed_out` result or a timeout status, as Java's benchmark does: the
+  collection, a suite run, a per-test evidence run, a benchmark
+  repetition, `validate_source`, `prune_collection_breakers`, the
+  excluded-items listing, the tool check's collection and
+  `provision_runtime`, which then keeps the environment's directory. A
+  stopped command that ended still gives `timed_out`.
+- A C operation whose command reaches its timeout, or fails, while the
+  stopped command may still run raises that error, as the Python
+  operations do: a build step, a compile or link, a test program's listing
+  and run, a test's run, ctest's listing, a benchmark's processor read and
+  repetitions, the excluded-items listing and the search for refused
+  counts. A raised timeout names the command. A mutation run first waits,
+  up to the end of its wall clock, until such a command of its test runs
+  is disposed of, so that the mutant counts as timed out. When the command
+  is not disposed of by then, the run raises the timeout. A stopped command
+  that ended still gives `timed_out`.
+- `WarmedBenchmarkIdentity.jvm_args` is named `runtime_args`: the arguments
+  of each fork's runtime, for Java the project's test JVM arguments, then
+  the context's interpreter flags. Code that passes or reads `jvm_args`
+  uses `runtime_args`.
+
 ## 0.1.1
 
 Bug-fix release. It changes:

@@ -88,17 +88,25 @@ def is_group_command(proc: Any) -> bool:
 
 
 def _signal_group(proc: Any, sig: int) -> None:
+    """Send ``sig`` to the command's group. A group without a live member
+    this process may signal has nothing to signal: macOS answers EPERM, not
+    ESRCH, while the members wait to be reaped. Disposal waits until the
+    group is empty."""
     try:
         os.killpg(proc._langadapter_process_group, sig)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
 def _group_empty(proc: Any) -> bool:
+    """Whether the command's group has no process left. A group that answers
+    EPERM still has members, on macOS those that wait to be reaped."""
     try:
         os.killpg(proc._langadapter_process_group, 0)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        pass
     return False
 
 

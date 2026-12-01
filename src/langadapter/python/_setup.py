@@ -17,6 +17,7 @@ from langadapter.capabilities import Availability
 from langadapter._environment import captured, selected_executable
 from langadapter.context import ContainerExecution, Interpreter, ProjectInputSelection
 from langadapter.errors import InvalidRequest
+from langadapter._execution_scope import reraise_unresolved
 from langadapter.execution import executor_for
 from langadapter.outcomes import Outcome
 from langadapter.setup import (
@@ -517,8 +518,9 @@ def _collection_items(adapter, request):
             timeout = request.remaining_timeout("test collection", probe=False)
             collected, refusal, first = verification_collection(
                 adapter, request.source_files[0], timeout)
-        except subprocess.TimeoutExpired:
-            pass
+        except subprocess.TimeoutExpired as exc:
+            # Out of time, or a timed-out collection whose command may still run.
+            reraise_unresolved(exc)
     if collected is None or collected.outcome is Outcome.TIMED_OUT:
         return [ProjectSetupItem(key, False, None, None, reason=reason, action=_actions.RUN,
                                  tried_by="run")

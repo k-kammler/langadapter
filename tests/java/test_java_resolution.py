@@ -144,6 +144,47 @@ def test_maven_and_gradle_resolve_the_same_project_alike(
                for name in jars["maven"] - jars["gradle"])
 
 
+@pytest.mark.parametrize(("named", "reason"), [
+    (False, "no gradle launcher: the project has no wrapper, LANGADAPTER_GRADLE is not set in "
+            "the context's environment, and none is on the path"),
+    (True, "no gradle launcher: the project has no wrapper, LANGADAPTER_GRADLE names no file "
+           "that exists, and none is on the path")])
+def test_a_missing_launcher_says_whether_the_context_names_one(tmp_path, named, reason):
+    """A Gradle project without its wrapper and without gradle on the path:
+    the reason tells a context that names no launcher from one that names a
+    file that is not there."""
+    root = tmp_path / "calc"
+    root.mkdir()
+    (root / "build.gradle").write_text("plugins { id 'java' }\n", encoding="utf-8")
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    (tmp_path / "scratch").mkdir()
+    environment = {"PATH": str(empty)}
+    if named:
+        environment["LANGADAPTER_GRADLE"] = str(tmp_path / "no-gradle-here")
+    result = resolve(str(root), None, LocalExecutor(), str(tmp_path / "scratch"),
+                     environment=environment)
+    assert result.outcome is Outcome.MISSING_SETUP
+    assert result.reason == reason
+
+
+@pytest.mark.mutation_tool
+def test_the_command_runs_a_gradle_example_with_the_launcher_its_process_names(
+        java_project, jdks, gradle, monkeypatch, capsys):
+    """langadapter check --example makes its own context: the Gradle launcher
+    that the process's LANGADAPTER_GRADLE names runs the example, with no
+    gradle on the path."""
+    from langadapter.cli import main
+
+    jdk = _jdk(jdks, 21)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(Path(jdk.home) / "bin"), "/usr/bin", "/bin"]))
+    monkeypatch.setenv("LANGADAPTER_GRADLE", gradle)
+    status = main(["check", "java", "--example", str(java_project("gradle"))])
+    printed = capsys.readouterr().out
+    assert "no gradle launcher" not in printed
+    assert status == 0, printed
+
+
 @pytest.mark.parametrize("build", ["maven", "gradle"])
 def test_generated_tests_compile_against_the_resolved_project(
         java_project, jdks, maven, gradle, tmp_path, build):

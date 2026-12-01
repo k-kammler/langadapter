@@ -2,19 +2,15 @@
 the plugins they load with ``-p`` (import origin, journal, leak observer,
 run record, eviction shield, evidence times, the run as delivered, paths)
 and the import probe, with the names they read (``ENV_PREFIX`` and the
-other constants) and the functions that render them, and the identity of
-the determinism instrument a delivered suite carries. A change to these bytes changes what a
-measurement runs.
+other constants) and the functions that render them. A change to these
+bytes changes what a measurement runs.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-import hashlib
 from langadapter.execution import ENV_PREFIX
-from langadapter.outcomes import InstrumentIdentity
-from langadapter.python.project import _INSTRUMENT_MARKER
 from langadapter.suites import TestId
 
 
@@ -688,17 +684,17 @@ JOURNAL_PLUGIN = "langadapter_journal"
 
 def journal_plugin_text() -> str:
     """The journal hooks alone, with the variable names: the plugin
-    of a run that journals without the instrument."""
+    of a run that journals."""
     return render(_JOURNAL_HOOKS)
 
 
-# The read-only leak observer: the plugin a run without the instrument loads
-# (``-p``) when it asks for the leak record. Before each test it copies the
+# The read-only leak observer: the plugin a run loads (``-p``) when it asks
+# for the leak record. Before each test it copies the
 # names of the module under test (@PREFIX@TARGET_MODULE_FILE) and reads the
 # options of the libraries already loaded (numpy's error and print settings,
 # xarray's options). Once the test's own fixtures are torn down it compares,
 # and a test with a difference appends one line to @PREFIX@LEAK_JOURNAL in the
-# instrument record's format, so the same leak reads the same. It imports no
+# form ``read_leak_journal`` reads. It imports no
 # library, restores nothing and swallows its own errors, so it never changes
 # a verdict: each test is compared with the state it found.
 LEAK_OBSERVER_PLUGIN = "langadapter_leaks"
@@ -819,7 +815,7 @@ if _JOURNAL:
 
 def leak_observer_text() -> str:
     """The read-only leak observer, with the variable names: the
-    plugin of a run that records leaks without the instrument."""
+    plugin of a run that records leaks."""
     return render(_LEAK_OBSERVER)
 
 
@@ -1071,12 +1067,11 @@ def pytest_sessionfinish(session, exitstatus):
         _json.dump({"durations": _DURATIONS, "contexts": _measuring() is not None}, handle)
 '''
 
-# The run as delivered: a test file run as a user who copied it would, without
-# the instrument. Loaded into that run only, the plugin seeds Python's, numpy's
-# and sympy's generators once at session start (the instrument reseeds 0 before
-# every test), gives hypothesis's plugin the seed when the command gave none,
-# and reverses the collected order when asked. The environment carries the
-# hash seed. A seed other than the instrument's finds a test that needs it.
+# The run as delivered: a test file run as a user who copied it would. Loaded
+# into that run only, the plugin seeds Python's, numpy's and sympy's
+# generators once at session start, gives hypothesis's plugin the seed when
+# the command gave none, and reverses the collected order when asked. The
+# environment carries the hash seed.
 _DELIVERED_PLUGIN = '''"""Seeds a run as delivered once, when the session starts, and orders it.
 Loaded into the run as delivered only."""
 import os as _os
@@ -1120,10 +1115,10 @@ def pytest_collection_modifyitems(session, config, items):
 '''
 
 
-def _delivered_setup(head: str, origin: str) -> str:
+def _delivered_setup(setup_text: str, origin: str) -> str:
     """The setup file a run as delivered stages beside a test file: the
-    suite's import part ``head``, executed as if at ``origin``, the setup
-    file it comes from, so a path it computes from ``__file__`` (the project
+    suite's setup file ``setup_text``, executed as if at ``origin``, where it
+    comes from, so a path it computes from ``__file__`` (the project
     root, a ``../src``) is the one beside the suite. Its names become the
     staged file's, which pytest takes as fixtures and hooks."""
     helper = f"{DELIVERED_MODULE}_setup"
@@ -1132,7 +1127,7 @@ def _delivered_setup(head: str, origin: str) -> str:
         f"    namespace = {{key: value for key, value in scope.items()\n"
         f"                 if key.startswith('__') and key.endswith('__')}}\n"
         f"    namespace['__file__'] = {origin!r}\n"
-        f"    exec(compile({head!r}, {origin!r}, 'exec', dont_inherit=True),\n"
+        f"    exec(compile({setup_text!r}, {origin!r}, 'exec', dont_inherit=True),\n"
         f"         namespace)\n"
         f"    scope.update({{key: value for key, value in namespace.items()\n"
         f"                  if not (key.startswith('__')\n"
@@ -1141,9 +1136,6 @@ def _delivered_setup(head: str, origin: str) -> str:
         f"{helper}(globals())\n"
         f"del {helper}\n")
 
-
-#: The instrument's name in an observation's identity.
-INSTRUMENT_NAME = "determinism"
 
 #: The module name of the plugin that prints an owned copy's traceback paths
 #: as a run in the original project prints them.
@@ -1310,18 +1302,3 @@ print(json.dumps({"name": name, "top": top, "root": directory,
                   "verdict": verdict(name, top, os.path.isdir(top)),
                   "candidates": candidates}))
 '''.replace("@LOCATIONS@", _LOCATIONS)
-
-
-def _instrument_tail(text: str) -> Optional[str]:
-    start = text.find(_INSTRUMENT_MARKER)
-    return text[start:] if start >= 0 else None
-
-
-def instrument_identity(text: str) -> Optional[InstrumentIdentity]:
-    """The instrument ``text`` carries from its header on, identified by the
-    first 16 hex digits of that text's SHA-256. None when it carries none."""
-    tail = _instrument_tail(text)
-    if tail is None:
-        return None
-    return InstrumentIdentity(
-        INSTRUMENT_NAME, hashlib.sha256(tail.encode("utf-8")).hexdigest()[:16])

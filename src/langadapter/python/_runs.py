@@ -8,8 +8,7 @@ the run's own, unless a prepared copy's bytecode store seeds the copy, pytest's
 cache is off, report and coverage data go to the adapter's temporary directory, and the
 configuration is the context's (the project's file with ``-c``, else pytest's
 defaults), with the suite root as root directory and setup-discovery limit. The
-result reports the side effects a request asks for and the determinism
-instrument a setup file carries: the isolating
+result reports the side effects a request asks for: the isolating
 configuration of a suite staged outside the project, the removal of files
 earlier runs created, and the timeout journal. In a container context the
 project's files are checked and identified inside the container, and the
@@ -28,8 +27,8 @@ its cases' items and sums their times, which the evidence-times plugin
 records for setup, call and teardown. A benchmark times pytest repetitions from outside the test process,
 warm-ups discarded (they leave the bytecode cache), optionally under the
 process's benchmark lock (``serialize``) and on a processor set (``taskset``).
-A run as delivered runs each test file alone with its import setup, without
-the instrument.
+A run as delivered runs each test file alone with the setup file of its
+directory.
 """
 from __future__ import annotations
 
@@ -52,16 +51,14 @@ from langadapter.errors import InvalidRequest
 from langadapter.execution import (
     _retain_scratch, container_path, execution_identity, rebase_path,
 )
-from langadapter.outcomes import (
-    FileIdentity, InstrumentIdentity, ObservationIdentity, Outcome,
-)
+from langadapter.outcomes import FileIdentity, ObservationIdentity, Outcome
 from langadapter.python._mutation import parse_journal
 from langadapter.python._plugins import (
     _DELIVERED_PLUGIN, JOURNAL_PLUGIN, LEAK_OBSERVER_PLUGIN, RECORD_PLUGIN, RUN_RECORD_MARK,
     journal_plugin_text, leak_observer_text, run_record_text, _delivered_setup,
     COPY_ORIGIN_PLUGIN, ORIGIN_PLUGIN, SOURCE_DIRS, copy_origin_plugin_text,
     origin_environment, origin_events, origin_plugin_text, origin_refusal, read_origin,
-    _PATHS_PLUGIN, _PATHS_PLUGIN_TEXT, _WHERE_IMPORTED, instrument_identity,
+    _PATHS_PLUGIN, _PATHS_PLUGIN_TEXT, _WHERE_IMPORTED,
     PROFILE_PLUGIN, node_parts, profile_plugin_text, test_of_nodeid,
     TEMPDIR_PREFIX, SHIELD_MODULE, DELIVERED_MODULE, render,
 )
@@ -78,9 +75,7 @@ from langadapter.python._output import (
     collection_diagnostic, collection_outcome, recorded_unsound_tests,
     unsound_test_warnings, without_report_line,
 )
-from langadapter.python.project import (
-    _PytestMissing, _INSTRUMENT_MARKER, PytestOptions, loaded_setup_files,
-)
+from langadapter.python.project import _PytestMissing, PytestOptions, loaded_setup_files
 from langadapter.runs import (
     ERROR, FAILED, PASSED, SKIPPED, XFAILED, CollectionRequest, CollectionRun,
     CoverageObservation, Leak, RunCounts, RunDiagnostic, SideEffects, SuiteRun,
@@ -96,18 +91,6 @@ import shutil
 from langadapter import placement
 from dataclasses import replace
 from langadapter.python._sources import _parent_dir
-
-
-def carried_instrument(setup_files: List[Path],
-                       ) -> Optional[InstrumentIdentity]:
-    """The instrument the first of ``setup_files`` that carries one carries,
-    which runs whether or not a request asks for it."""
-    for path in setup_files:
-        identity = instrument_identity(
-            path.read_text(encoding="utf-8", errors="replace"))
-        if identity is not None:
-            return identity
-    return None
 
 
 def failing_tests(report: Path, files: Sequence[str] = ()) -> Tuple[TestId, ...]:
@@ -389,15 +372,12 @@ class _SuiteRunner:
                             for p in request.suite.setup_files]
         self._check_setup_files()
         self._check_suite_location()
-        self._check_observations()
         self.target = self._project_file("coverage_target",
                                          request.coverage_target)
         self.module = self._project_file(
             "module_under_test", request.module_under_test) or self.target
         self.written: List[str] = []
         self.removed: Tuple[str, ...] = ()
-        self.instrument: Optional[InstrumentIdentity] = None
-        self.source: Optional[str] = None
         self.journal: Optional[Path] = None
         self.record: Optional[Path] = None
         self.leak_record = False
@@ -460,15 +440,6 @@ class _SuiteRunner:
                 f"pytest loads {', '.join(self._relative(p) for p in unlisted)}"
                 f" for the suite's test files. List it among the setup files")
 
-    def _check_observations(self) -> None:
-        """A run as delivered runs without the instrument, so no setup file
-        of the suite may carry it."""
-        carried = self._suite_instrument()[0] is not None
-        if self.request.session_seed is not None and carried:
-            raise InvalidRequest(
-                "session_seed", "a setup file of the suite carries the "
-                "instrument, so the suite cannot run as delivered")
-
     def _relative(self, path: Path) -> str:
         return path.relative_to(self.suite_root).as_posix()
 
@@ -484,7 +455,6 @@ class _SuiteRunner:
         if self.request.remove_created_files:
             self.removed = tuple(self.adapter._created_files.begin(str(self.root)))
         self.storage_existed = storage_exists(self.adapter)
-        self.instrument, self.source = self._suite_instrument()
         env = self.adapter._build_env(str(self.root))
         # A temporary directory of the run's own, as each mutant's run has.
         run_tmp = scratch / "tmp"
@@ -503,12 +473,10 @@ class _SuiteRunner:
             # mutation clones. Keep its bytes while selecting this owned copy.
             env[self.adapter._env_name("MUTATION_SOURCE_ROOT")] = str(self.root)
             self.holds_module = self._import_from_the_copy(env)
-        # A carried instrument restores the module under test before each
-        # test, and the leak record compares it, when they know the module.
-        # A parent's value never leaks in.
+        # The leak record compares the module under test, when it knows the
+        # module. A parent's value never leaks in.
         name = self.adapter._env_name("TARGET_MODULE_FILE")
-        if ((self.instrument is not None or self.request.record_leaks)
-                and self.module is not None):
+        if self.request.record_leaks and self.module is not None:
             env[name] = str(self.module)
         else:
             env.pop(name, None)
@@ -520,25 +488,23 @@ class _SuiteRunner:
         if self.request.timeout_journal:
             self.timeout_journal = scratch / "journal"
             env[evidence] = str(self.timeout_journal)
-            if self.instrument is None:
-                journal_dir = scratch / "journal_plugin"
-                journal_dir.mkdir()
-                (journal_dir / f"{JOURNAL_PLUGIN}.py").write_text(
-                    journal_plugin_text(), encoding="utf-8")
-                self.adapter._prepend_pythonpath(env, str(journal_dir))
-                args += ["-p", JOURNAL_PLUGIN]
+            journal_dir = scratch / "journal_plugin"
+            journal_dir.mkdir()
+            (journal_dir / f"{JOURNAL_PLUGIN}.py").write_text(
+                journal_plugin_text(), encoding="utf-8")
+            self.adapter._prepend_pythonpath(env, str(journal_dir))
+            args += ["-p", JOURNAL_PLUGIN]
         if self.request.record_leaks:
             self.journal = scratch / "leaks.jsonl"
             env[self.adapter._env_name("LEAK_JOURNAL")] = str(self.journal)
-            if self.instrument is None:
-                # Without the instrument the read-only observer takes the
-                # record, from the command line, beside nothing of the suite.
-                observer_dir = scratch / "leak_plugin"
-                observer_dir.mkdir()
-                (observer_dir / f"{LEAK_OBSERVER_PLUGIN}.py").write_text(
-                    leak_observer_text(), encoding="utf-8")
-                self.adapter._prepend_pythonpath(env, str(observer_dir))
-                args += ["-p", LEAK_OBSERVER_PLUGIN]
+            # The read-only observer takes the record, from the command
+            # line, beside nothing of the suite.
+            observer_dir = scratch / "leak_plugin"
+            observer_dir.mkdir()
+            (observer_dir / f"{LEAK_OBSERVER_PLUGIN}.py").write_text(
+                leak_observer_text(), encoding="utf-8")
+            self.adapter._prepend_pythonpath(env, str(observer_dir))
+            args += ["-p", LEAK_OBSERVER_PLUGIN]
         # pytest's own account of the run, which its summary counts
         # (``runner_counts``) come from. A parent's value never leaks in.
         self.record = scratch / "record.json" if record else None
@@ -675,7 +641,8 @@ class _SuiteRunner:
                 if outcome is Outcome.INFRASTRUCTURE_FAILURE:
                     _retain_scratch(scope, reason or "collection produced no verdict")
                 files = self._collected_files()
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            reraise_unresolved(exc)
             return result(Outcome.TIMED_OUT,
                           f"collection reached the timeout of {self.request.timeout_s:g} s",
                           diagnostic="collection timed out")
@@ -724,7 +691,8 @@ class _SuiteRunner:
                 completed = self.adapter._executor().run(
                     command, cwd=str(self.root), env=env,
                     timeout=self.request.timeout_s)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
+                reraise_unresolved(exc)
                 _retain_scratch(scope, "suite execution timed out")
                 tests, unmatched, _, _ = self._read_report(report)
                 return self._result(
@@ -898,13 +866,6 @@ class _SuiteRunner:
         if block["ended"] or not block["hung"]:
             return None
         return test_of_nodeid(block["hung"])
-
-    def _suite_instrument(self) -> Tuple[Optional[InstrumentIdentity],
-                                         Optional[str]]:
-        """The instrument a listed setup file carries, which runs whether
-        or not the request asks for it."""
-        identity = carried_instrument(self.setup_files)
-        return (identity, "suite") if identity is not None else (None, None)
 
     def _pytest_args(self, scratch: Path) -> List[str]:
         options = self.options
@@ -1123,31 +1084,8 @@ class _SuiteRunner:
         covered = statements.get("covered_lines")
         if covered is None:
             return None, "its data gives no statements of the target"
-        return self._observation(entry, covered, statements.get("traced_lines")), ""
-
-    def _observation(self, entry, covered, traced) -> CoverageObservation:
-        """The target's coverage from its coverage.py report ``entry``, the
-        ``covered`` statements and the ``traced`` lines, its branch items
-        named by the target's path from the root. The suite run and the
-        evidence run both build theirs here."""
-        identity = self._target_identity()
-        missing = [int(n) for n in entry.get("missing_lines") or []]
-
-        def arcs(key: str) -> Tuple[BranchItem, ...]:
-            return tuple(BranchItem(identity.path, int(a[0]), int(a[1]))
-                         for a in entry.get(key) or [] if len(a) >= 2)
-
-        taken = arcs("executed_branches")
-        return CoverageObservation(
-            target=identity,
-            statements=tuple(sorted({int(n) for n in covered}
-                                    | set(missing))),
-            covered=tuple(sorted(int(n) for n in covered)),
-            branches=tuple(sorted(set(taken) | set(arcs("missing_branches")),
-                                  key=lambda b: (b.source, b.destination))),
-            taken=tuple(sorted(taken,
-                               key=lambda b: (b.source, b.destination))),
-            traced_lines=tuple(int(n) for n in traced or ()))
+        return coverage_observation(self._target_identity(), entry, covered,
+                                    statements.get("traced_lines")), ""
 
     # The result
 
@@ -1163,7 +1101,7 @@ class _SuiteRunner:
                     if self.target is not None else None),
             suite=self.request.suite.identity(),
             toolchain=self.adapter.toolchain_identity(),
-            instrument=self.instrument,
+            instrument=None,
             execution=execution_identity(self.adapter.context))
 
     def _end_run(self) -> None:
@@ -1178,7 +1116,6 @@ class _SuiteRunner:
 
     def _side_effects(self) -> SideEffects:
         return SideEffects(
-            instrument=self.instrument, instrument_source=self.source,
             files_written=tuple(self.written),
             files_removed=tuple(self.removed),
             leak_record=self.leak_record,
@@ -1274,6 +1211,31 @@ def _same_file(path: str, root: str) -> str:
     directory), links resolved, in the platform's case and separators."""
     full = path if os.path.isabs(path) else os.path.join(root, path)
     return os.path.normcase(os.path.realpath(full))
+
+
+def coverage_observation(identity: FileIdentity, entry: Dict[str, Any], covered: Sequence[int],
+                         traced: Optional[Sequence[int]]) -> CoverageObservation:
+    """The coverage of the target ``identity`` from its coverage.py report
+    ``entry``, the ``covered`` statements and the ``traced`` lines, its
+    branch items named by the target's path from the root. The suite run, the
+    evidence run and the listing of excluded items build theirs here."""
+    missing = [int(n) for n in entry.get("missing_lines") or []]
+
+    def arcs(key: str) -> Tuple[BranchItem, ...]:
+        return tuple(BranchItem(identity.path, int(a[0]), int(a[1]))
+                     for a in entry.get(key) or [] if len(a) >= 2)
+
+    taken = arcs("executed_branches")
+    return CoverageObservation(
+        target=identity,
+        statements=tuple(sorted({int(n) for n in covered}
+                                | set(missing))),
+        covered=tuple(sorted(int(n) for n in covered)),
+        branches=tuple(sorted(set(taken) | set(arcs("missing_branches")),
+                              key=lambda b: (b.source, b.destination))),
+        taken=tuple(sorted(taken,
+                           key=lambda b: (b.source, b.destination))),
+        traced_lines=tuple(int(n) for n in traced or ()))
 
 
 def _file_entry(files: Dict[str, Any], target: str, root: str) -> Optional[Dict[str, Any]]:
@@ -1520,7 +1482,8 @@ class _EvidenceRunner(_SuiteRunner):
                     return self.adapter._executor().run(
                         command, cwd=str(self.root), env=env,
                         timeout=self.request.timeout_s)
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
+                    reraise_unresolved(exc)
                     _retain_scratch(td, "per-test evidence execution timed out")
                     return None
 
@@ -1681,7 +1644,8 @@ class _EvidenceRunner(_SuiteRunner):
         covered = statements.get("covered_lines")
         if entry is None or covered is None:
             return None
-        return self._observation(entry, covered, statements.get("traced_lines"))
+        return coverage_observation(self._target_identity(), entry, covered,
+                                    statements.get("traced_lines"))
 
     def _evidence(self, outcome: Outcome, reason: str, *, tests=(),
                   untimed=(), unmatched=(), kills: Optional[str] = None,
@@ -1777,7 +1741,8 @@ class _BenchmarkRunner(_SuiteRunner):
                     run = (check, check_env) if index == 0 else (command, env)
                     try:
                         completed = self._repetition(*run)
-                    except subprocess.TimeoutExpired:
+                    except subprocess.TimeoutExpired as exc:
+                        reraise_unresolved(exc)
                         _retain_scratch(td, "benchmark repetition timed out")
                         # The stopped run's files are the next run's to remove.
                         self._end_run()
@@ -1932,14 +1897,14 @@ def run_as_delivered(adapter, request: SuiteRunRequest, *,
             staged_test.write_text(text, encoding="utf-8")
             staged_setups = ()
             if setup in setups:
-                head = setup.read_text(encoding="utf-8").partition(_INSTRUMENT_MARKER)[0]
-                if head.strip():
+                setup_text = setup.read_text(encoding="utf-8")
+                if setup_text.strip():
                     origin = (rebase_path(setup.as_posix(), adapter._work_dir(),
                                           adapter._container_work_dir())
                               if container else str(setup))
                     staged_setup = stage / "conftest.py"
                     staged_setup.write_text(
-                        _delivered_setup(head, origin), encoding="utf-8")
+                        _delivered_setup(setup_text, origin), encoding="utf-8")
                     staged_setups = (str(staged_setup),)
             remaining = deadline - time.monotonic()
             run = None
@@ -1994,7 +1959,7 @@ def run_as_delivered(adapter, request: SuiteRunRequest, *,
         if run.outcome == Outcome.TEST_FAILURES:
             outcome = Outcome.TEST_FAILURES
     if outcome == Outcome.TEST_FAILURES:
-        reason = "one or more tests failed without the measurement instrument"
+        reason = "one or more tests failed in the run as delivered"
     totals = {}
     for field in RunCounts.__dataclass_fields__:
         values = [getattr(count, field) for count in counts]
@@ -2027,7 +1992,7 @@ class MeasurementDataUnreadable(RuntimeError):
 
 
 class LeakRecord(NamedTuple):
-    """A test that left shared state the instrument restores changed, as
+    """A test that left shared state changed, as
     recorded once its own fixtures were torn down: the test in the
     failing-test listing's form (``classname.name`` without ``[param]``) and
     as pytest's node id, the names of the module under test it added,
@@ -2121,7 +2086,7 @@ def record_collected_nothing(record: Optional[Dict[str, Any]]) -> bool:
 def read_leak_journal(path: str) -> Optional[Tuple[LeakRecord, ...]]:
     """The leak records a run wrote to ``path``, in the order the tests
     finished. None when the journal holds no mark that the record was taken
-    (the instrument had no record, or the run ended before loading it)."""
+    (the observer was not loaded, or the run ended before loading it)."""
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:

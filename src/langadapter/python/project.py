@@ -29,9 +29,6 @@ from langadapter import _process_tree
 from langadapter._owned_directory import OwnedDirectory
 
 
-#: The line that opens the determinism instrument in the setup file of a
-#: suite delivered with it. What precedes it is the suite's import shim.
-_INSTRUMENT_MARKER = "# Deterministic random state for every test."
 #: The stem of the project's pytest configuration copied beside a suite.
 _PYTEST_CONFIG_COPY = "project_pytest"
 

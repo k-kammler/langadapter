@@ -121,6 +121,12 @@ def _runtime(request, executor, required):
     compiler = home / "bin" / ("javac.exe" if os.name == "nt" and not container else "javac")
     try:
         if not all(_file(request, executor, "is_file", value) for value in (home / "release", java, compiler)):
+            if not container and jdk.apple_launcher(str(address)):
+                # Asking which JDK the launcher runs would run a command.
+                return ProjectSetupItem("runtime", required, Availability.MISSING_SETUP, Outcome.MISSING_SETUP,
+                    selected=selected, reason=f"the selected java {address} is Apple's launcher, whose "
+                    "own directory holds no JDK, and this check runs nothing to learn the JDK it runs",
+                    action=f"select a JDK by its home, which {jdk.JAVA_HOME_TOOL} -V lists")
             return ProjectSetupItem("runtime", required, Availability.MISSING_SETUP, Outcome.MISSING_SETUP,
                 selected=selected, reason="the selected directory is not a full JDK (release, bin/java or bin/javac is missing)",
                 action="select a JDK home, not a JRE, that has release, bin/java and bin/javac")

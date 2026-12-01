@@ -3,9 +3,9 @@
 `langadapter.c.adapter.CAdapter` runs the tests of one C file of a project,
 measures the file's line and branch coverage with gcov (read through gcovr),
 reports each test's own coverage, and measures the file's mutants with Mull.
-It works on Linux only. On another system each of its operations and its
-capability report read missing setup with "the C adapter runs on Linux only in
-this version", which on Windows adds "on Windows in WSL", and
+It works on Linux and macOS. On another system each of its operations and its
+capability report read missing setup with "the C adapter runs on Linux and
+macOS in this version", which on Windows adds "on Windows in WSL", and
 `langadapter check c` names it in its second line and ends with status 1.
 
 ## What it needs
@@ -15,7 +15,8 @@ this version", which on Windows adds "on Windows in WSL", and
   [home page](https://k-kammler.github.io/langadapter/#install) gives the
   command.
 - The project's GCC with the gcov of the same release, as most Linux
-  distributions install them together, of a version
+  distributions and Homebrew on macOS ([macOS](#macos)) install them
+  together, of a version
   [Tested environments](../reference/tested-environments.md#c-projects)
   names. The context names that GCC as
   its interpreter, such as
@@ -28,12 +29,13 @@ this version", which on Windows adds "on Windows in WSL", and
   over the calling process's variables, unless the context replaces them.
   It finds cmake, ar, prlimit and taskset on that PATH too, and without a
   PATH it looks in the system's default path (`os.defpath`).
-- For utest.h tests (`c_tests` `c`), stdbuf (coreutils) on that PATH. A
-  suite run and a run as delivered start each test program under it, which
-  keeps the program's output line-buffered, so the lines before a crash or
-  the timeout are kept. Without it, every operation that runs the project's
-  tools and the capability report give missing setup before anything is
-  built.
+- For utest.h tests (`c_tests` `c`) on Linux, stdbuf (coreutils) on that
+  PATH. A suite run and a run as delivered start each test program under
+  it, which keeps the program's output line-buffered, so the lines before a
+  crash or the timeout are kept. Without it, every operation that runs the
+  project's tools and the capability report give missing setup before
+  anything is built. On macOS each test program holds an object of the
+  adapter's that does the same, and no stdbuf is needed.
 - For mutation, Mull for an LLVM release `N`, and clang `N`, as
   [Tested environments](../reference/tested-environments.md#c-projects)
   states. The adapter takes `mull-runner-N` from `c_mull`, else the newest on the
@@ -41,6 +43,8 @@ this version", which on Windows adds "on Windows in WSL", and
   runner's `bin`, and clang from that prefix's `lib/llvm-N/bin`, else
   `clang-N` on the context's PATH. This is the layout of Mull's and Ubuntu's
   packages, also when they are unpacked with `dpkg -x` instead of installed.
+- For the excluded mutants of `tests.excluded_items`, binutils' `readelf`
+  and `objdump` on the context's PATH ([Excluded items](#excluded-items)).
 
 The C tests use utest.h, which LangAdapter ships, so a project needs no test
 framework of its own.
@@ -48,7 +52,7 @@ framework of its own.
 The setup check, `langadapter.inspect_project("c", request)`, reports
 these needs as items: `runtime` for the compiler with its gcov, which it
 starts to read their versions, then `tree-sitter-c`, `gcovr` and
-`setuptools`, `stdbuf` for utest.h tests, `prlimit` when
+`setuptools`, `stdbuf` for utest.h tests on Linux, `prlimit` when
 `c_address_space_limit` is set, and `mull` for Mull with its clang, required
 when the request names a mutation operation. A missing item gives its next
 step. The tool check, `langadapter.verify_project`, also starts each tool it
@@ -137,10 +141,14 @@ UTEST_MAIN()
 ```
 
 A test file that does not compile or link ends the run as a collection
-failure that carries the diagnostic `compile_error`. Its message is the
-step that failed, and the run's reason detail holds the compiler's or
-linker's error lines, with the test file named as the suite names it,
-utest.h by its name and the project's files by their paths in the project.
+failure that carries the diagnostic `compile_error`, and so does a target
+that does not compile with its build's flags, as a Python target that does
+not import. Its message is the step that failed, and the run's reason
+detail holds the compiler's or linker's error lines, with the test file
+named as the suite names it, utest.h by its name and the project's files
+by their paths in the project. A make, cmake, configure or setuptools build
+is recorded on the adapter's first run of a target: a target that does not
+compile then fails that build step instead, as an infrastructure failure.
 
 A test that corrupts memory or relies on undefined behavior can leave
 counters from which gcov reads a negative count or one of 2^32 or more,
@@ -203,7 +211,9 @@ infrastructure failure that names no test.
   through `sh` under `stdbuf`. `stdbuf` works through `LD_PRELOAD`, so the
   program's environment holds `LD_PRELOAD`, which a test can read. `sh`
   writes the program's stderr into its stdout and can add `PWD` to that
-  environment.
+  environment. On macOS no `stdbuf` starts: the program holds the
+  adapter's line-buffering object, and its environment holds
+  `_STDBUF_O=L`, which a test can read.
 
 ### A project's own test programs
 
@@ -283,6 +293,17 @@ each retried run's mutant and test (`retried`) and counts them
 (`retried_runs`). A process whose end is not confirmed by the run's wall
 clock limit ends the run with the failure, since it may still run.
 
+## Excluded items
+
+`tests.excluded_items` lists a target's lines, branches and mutants that no
+execution reaches, or that compile to the original's code, by the rules
+`after_jump`, `constant_branch`, `on_unreachable_line`,
+`compiler_equivalent`, `enum_default` and `abort_guard`, without a test
+run. Its mutants need binutils' `readelf` and `objdump` on the context's
+PATH, and on macOS it reports `unsupported`.
+[Excluded items](excluded-items.md#c) gives each rule and how the C
+listing reads the source and Mull's mutants.
+
 ## What it does not provide
 
 The C adapter reports these operations as not implemented
@@ -297,13 +318,45 @@ The C adapter reports these operations as not implemented
 
 Python tests of an extension (`c_tests` `python`) have Python's
 `check_structure`, `imports`, `resolve_collisions`, `normalize_bindings` and
-`normalize_shadowed`, and ctest's tests (`c_tests` `ctest`) have no
-`stage_pool` either.
+`normalize_shadowed`.
 
 A run of C tests refuses as unsupported a request for a side effect the
 adapter does not provide: `record_leaks`, `session_seed` (0 included),
 `reverse_order`, `isolation_config` or `remove_created_files`. C runs
 locally only, never in a container, as [Containers](containers.md) says.
+
+## macOS
+
+On macOS `cc` and `gcc` are Apple's clang, which the adapter refuses, since
+coverage needs GCC's gcov. Install Homebrew's GCC, such as the formula
+`gcc@15`, and name its `gcc-15` with `CC` or `c_compiler`. The adapter takes
+the `gcov-15` beside it, as on Linux. `langadapter toolchains c` installs the
+tools [Tested environments](../reference/tested-environments.md#the-toolchain-recipe)
+names on <!-- mac-releases -->macOS 26 and 27<!-- /mac-releases --> on Apple silicon and sets `CC` in its `c.env`.
+
+What differs from Linux:
+
+- No `stdbuf` starts. Each utest.h test program the adapter links holds an
+  object of the adapter's that keeps the program's output line-buffered in
+  a suite run and a run as delivered. It reads `_STDBUF_O=L` from the
+  program's environment, which a test can read.
+- A run whose test processes would get a variable whose name starts with
+  `DYLD_` is refused, also one from the calling process's environment.
+  macOS removes such variables when `/bin/sh` starts, which starts a suite
+  run's programs, and not when a measurement starts them directly. A
+  project's own libraries are found through the run path its link sets
+  (`-Wl,-rpath`), which a test program's link keeps.
+- `c_address_space_limit` is refused, since what `RLIMIT_AS` counts on
+  macOS is not established.
+- A benchmark with a processor set is unsupported, since macOS has no
+  processor affinity, and a benchmark records no allowed processors.
+- Each command runs in its own process group, and its cleanup is not
+  confirmed, as [Tested environments](../reference/tested-environments.md#macos)
+  says.
+- For Python tests of an extension, setuptools passes the interpreter's own
+  compile flags to GCC, and an interpreter built for two processors adds
+  `-arch arm64 -arch x86_64` among them. Use an interpreter built for one
+  processor, such as the recipe's CPython from uv.
 
 ## Settings
 
@@ -321,8 +374,8 @@ locally only, never in a container, as [Containers](containers.md) says.
 | `c_test_prelude` | headers every test file includes first, each passed as `-include`, as the project's own tests include them (such as `stdlib.h test/alloc-testing.h`). Setup files do not take them |
 | `c_ctest_arguments` | extra arguments for named ctest tests, after their own: `NAME ARGUMENT...` entries separated by `;` (such as `fuzz_test {seed}`). `{seed}` is 1, since a C run carries no session seed, so a test that seeds itself from the clock runs the same each time. A name ctest does not list is refused |
 | `c_test_support` | the sources the project's own test programs build with besides the target (`c_tests` `programs`), such as `test/framework.c test/alloc-testing.c`: the adapter gives them as the suite's setup files |
-| `c_test_environment` | variables every process of the adapter's runs gets, Python tests of an extension among them, as `NAME=value` words such as `CK_FORK=no`. Unlike the other settings, they reach the processes as variables of their own, not as one `LANGADAPTER_C_` variable |
-| `c_address_space_limit` | the most address space each test process may reserve, such as `2G` or a number of bytes. Each test process the adapter starts runs under `prlimit --as` with it (Python tests of an extension under the same `RLIMIT_AS`), while the build and the compiler do not. Empty, the default, sets no limit. The run's identity names the limit (`address_space_limit`) |
+| `c_test_environment` | variables every process of the adapter's runs gets, Python tests of an extension among them, as `NAME=value` words such as `CK_FORK=no`. Unlike the other settings, they reach the processes as variables of their own, not as one `LANGADAPTER_C_` variable. On macOS a variable whose name starts with `DYLD_` is refused, also from the calling process's environment, since macOS removes it from a suite run's programs only: a project's own libraries are found there through the run path their link sets (`-Wl,-rpath`), which a test program's link keeps |
+| `c_address_space_limit` | the most address space each test process may reserve, such as `2G` or a number of bytes. Each test process the adapter starts runs under `prlimit --as` with it (Python tests of an extension under the same `RLIMIT_AS`), while the build and the compiler do not. Empty, the default, sets no limit. The run's identity names the limit (`address_space_limit`). On macOS a nonempty value is refused as missing setup, "c_address_space_limit applies on Linux only in this version", since what `RLIMIT_AS` counts there is not established |
 | `python_executable`, `python_version`, `requirements`, `python_import_root`, `frozen_module_strategy`, `pytest_config` | Python's settings for Python tests of the target's extension: they choose and set up the Python that runs those tests as for [Python projects](python.md), and `python_import_root` names the directory the tests import the project's package from. `c_test_environment` gives those tests' processes their variables, so the adapter takes no `python_test_environment` |
 
 Programs that use LangAdapter pass C's own settings to the adapter as context

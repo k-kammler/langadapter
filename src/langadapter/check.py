@@ -18,9 +18,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Un
 
 from langadapter import consumers as _consumers, hooks as _hooks
 from langadapter._words import listed
-from langadapter.adapter import _unknown_setting_kinds
 from langadapter.capabilities import Availability
-from langadapter.context import ContainerExecution, ProjectContext
+from langadapter.context import ContainerExecution, Environment, ProjectContext
 from langadapter.outcomes import Outcome
 from langadapter.registry import create, registration
 from langadapter.runs import SuiteRunRequest
@@ -518,6 +517,20 @@ def _mutation_probe(adapter: Any, engine: str, example: Any) -> Tuple[str, str]:
                      "return each mutant with its status.")
 
 
+def _command_environment() -> Environment:
+    """The environment of a project context the langadapter command makes
+    itself: the Java build's launcher variables its process sets
+    (LANGADAPTER_MAVEN, LANGADAPTER_GRADLE, LANGADAPTER_BUILD_JAVA_HOME), which
+    a Java run reads from its context's environment only. The process's other
+    variables are inherited as for any context."""
+    import os
+
+    from langadapter.java._build import BUILD_JDK, LAUNCHER_VARIABLES
+
+    names = (*LAUNCHER_VARIABLES.values(), BUILD_JDK)
+    return Environment({name: os.environ[name] for name in names if os.environ.get(name)})
+
+
 def _supported(language: str, cls: type, example: Any, from_class: bool
                ) -> Tuple[Optional[Set[str]], str, type, str]:
     """The operations the adapter supports on the example's context, else the
@@ -525,7 +538,8 @@ def _supported(language: str, cls: type, example: Any, from_class: bool
     the class of the adapter made (``cls`` when none was): a language
     registered with a factory function is checked as the class it makes, and
     why its operations do not run on this system (``execution_setup_issue``)."""
-    context = example.context if example is not None else ProjectContext(str(Path.cwd()))
+    context = (example.context if example is not None
+               else ProjectContext(str(Path.cwd()), environment=_command_environment()))
     try:
         adapter = cls(context) if from_class else create(language, context)
         return ({o.name for o in adapter.operation_capabilities() if o.supported}, "",
@@ -714,8 +728,7 @@ def report(language: Union[str, type], example: Any = None,
                                                       isinstance(language, type))
     statuses = {entry.name: _status(cls, entry, live, supported)
                 for entry in _hooks.table()}
-    own = (((f"the adapter could not be created: {unmade}",) if unmade else ())
-           + _unknown_setting_kinds(getattr(cls, "project_settings", ())))
+    own = (f"the adapter could not be created: {unmade}",) if unmade else ()
     facts = [Item("facts", e.name, e.kind, e.title, statuses[e.name][0],
                   _neutral_message(e, *statuses[e.name]), e.guide)
              for e in _hooks.table() if e.family == "facts"]

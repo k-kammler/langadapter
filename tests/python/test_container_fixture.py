@@ -55,6 +55,10 @@ def test_seed_zero():
 def test_reload():
     importlib.reload(module)
 '''
+#: A setup file that seeds Python's generator with 0 before each test.
+SEEDING = ("import random\n\nimport pytest\n\n\n"
+           "@pytest.fixture(autouse=True)\n"
+           "def _seed_zero():\n    random.seed(0)\n")
 #: The conda environments of the benchmark images.
 _CONDA_ENVS = "/home/swe-bench/miniconda3/envs"
 
@@ -110,10 +114,10 @@ def test_the_capability_report_probes_the_container(instance):
     assert report.runtime.startswith("CPython 3.")
 
 
-def test_the_public_operations_run_in_the_container(instance, tmp_path, carry_instrument):
+def test_the_public_operations_run_in_the_container(instance, tmp_path):
     """Public suite runs, per-test evidence and benchmarks run in the
-    container, with the suite in the work directory. A copy that carries the
-    determinism instrument seeds its tests."""
+    container, with the suite in the work directory. A copy whose setup file
+    seeds each test passes the seed-dependent test."""
     _name, _python, zone = instance
     root = zone / "pproj"
     root.mkdir()
@@ -126,7 +130,7 @@ def test_the_public_operations_run_in_the_container(instance, tmp_path, carry_in
     seeded = zone / "ctests"
     seeded.mkdir()
     (seeded / "test_sign.py").write_text(TESTS, encoding="utf-8")
-    carry_instrument(seeded)
+    (seeded / "conftest.py").write_text(SEEDING, encoding="utf-8")
     carried = lb.Suite(str(seeded), ("test_sign.py",), ("conftest.py",))
     target = lb.FileIdentity.of(root / "sign.py", root)
 
@@ -260,29 +264,26 @@ def test_a_container_run_names_the_test_a_mutant_hangs(instance, staged,
         "test_countdown"]
 
 
-#: The first test changes a module setting and the second needs it unchanged,
-#: so the suite passes only with the per-test restore. No test reaches
+#: The first test sets a module setting through ``monkeypatch``, which
+#: restores it, and the second needs it unchanged. No test reaches
 #: ``x - 2``, and ``n * 2`` made ``n + 2`` fails the first test.
 FLAG_TARGET = ("FLAG = 0\n\n\n"
                "def flag():\n    return FLAG\n\n\n"
                "def unused(x):\n    return x - 2\n\n\n"
                "def double(n):\n    return n * 2\n")
 FLAG_TESTS = ("import flagged\nfrom flagged import double\n\n\n"
-              "def test_a_sets_the_flag():\n    flagged.FLAG = 1\n"
+              "def test_a_sets_the_flag(monkeypatch):\n"
+              "    monkeypatch.setattr(flagged, 'FLAG', 1)\n"
               "    assert double(3) == 6\n\n\n"
               "def test_b_reads_the_flag():\n    assert flagged.flag() == 0\n")
 
 
 @pytest.mark.mutation_tool
 @pytest.mark.parametrize("workers", [1, 2])
-def test_a_local_and_a_container_run_agree_on_a_suite_changing_the_module(
-        instance, tmp_path, workers, carried_instrument):
-    """A suite delivered with the instrument, after its import shim, has
-    the module restored before each test locally as in the container: one
-    whose first test changes the module measures the same verdicts and
-    killers on both, one worker in place and two in clones. Without the
-    restore the second test would fail under every mutant and kill the one
-    no test reaches. No run places the instrument itself."""
+def test_a_local_and_a_container_run_agree_on_a_suite(instance, tmp_path, workers):
+    """A suite after its import shim measures the same verdicts and killers
+    locally and in the container, one worker in place and two in clones,
+    and the mutant no test reaches survives."""
     _name, _python, zone = instance
     catalogue = Catalogue(operators=("core/ReplaceBinaryOperator_Sub_Add",
                                      "core/ReplaceBinaryOperator_Mul_Add"))
@@ -301,9 +302,6 @@ def test_a_local_and_a_container_run_agree_on_a_suite_changing_the_module(
                        root=str(root),
                        interpreter=lb.Interpreter(path=sys.executable)))
         _setup_test_env(PythonAdapter(context), str(tests), str(root))
-        conftest = tests / "conftest.py"
-        conftest.write_text(conftest.read_text(encoding="utf-8").rstrip("\n") + "\n\n\n"
-                            + carried_instrument, encoding="utf-8")
         with PythonAdapter(context).open_mutation_session(**options) as session:
             assert session.outcome is Outcome.COMPLETED, session.reason
             run = session.run(MutationRequest(

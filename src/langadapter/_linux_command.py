@@ -322,6 +322,8 @@ class _Command:
         self._renewal_pause = (0.0, 0.0)
         self._slowest_renewal = 0.0
         self._cancelled = False
+        #: A cancel asked for and not yet written (``_send_cancel``).
+        self._cancel_pending = False
         self._closed = False
         self._container = False
         self._cwd = None
@@ -434,13 +436,17 @@ class _Command:
         error._langadapter_linux_command = self
         error._langadapter_control = self.control.owned
 
-    def _write(self, operation) -> None:
-        if not self._lock.acquire(timeout=1):
-            raise ControlError("Supervisor control writer did not become available")
-        try:
-            operation()
-        finally:
-            self._lock.release()
+    def _send_cancel(self) -> None:
+        """Write a requested cancel once the control writer is free. Whoever
+        holds the writer calls this after letting it go, so a cancel that
+        found it held is written then and never dropped."""
+        while self._cancel_pending and self._lock.acquire(blocking=False):
+            try:
+                if self._cancel_pending:
+                    self.control.cancel()
+                    self._cancel_pending = False
+            finally:
+                self._lock.release()
 
     def _beat(self) -> None:
         last = (time.monotonic(), time.process_time())
@@ -461,9 +467,13 @@ class _Command:
                         last = (now, cpu)
                 finally:
                     self._lock.release()
+                self._send_cancel()
         except BaseException as error:
             self._heartbeat_error = error
             self._stopped.set()
+            # A cancel that found this failed renewal holding the writer.
+            with contextlib.suppress(Exception):
+                self._send_cancel()
 
     def _lease_note(self, reason) -> str:
         """For a lease expiry, this process's renewal record: a pause with
@@ -672,11 +682,15 @@ class _Command:
             raise
 
     def cancel(self) -> None:
+        """Ask the supervisor to end the command. It returns at once when a
+        lease renewal holds the control writer, which writes the request as
+        it ends."""
         if self._closed:
             # Nothing it owned remains to cancel.
             return
         self._cancelled = True
-        self._write(self.control.cancel)
+        self._cancel_pending = True
+        self._send_cancel()
 
     def _stop_heartbeat(self) -> None:
         self._stopped.set()
@@ -710,6 +724,11 @@ class _Command:
         # A command that ended without completing (its lease expired) under a
         # terminal report, so nothing it owned remains: its own failure.
         unfinished = None
+        # The local helper's exit with a terminal report, read below: no process
+        # holds a write end of its pipes, so a reader reaches end of file and
+        # they close after a failure too, the owner kept for a later close. A
+        # container's runner is confirmed by its own disposal below.
+        ended = False
         try:
             self._stop_heartbeat()
         except BaseException as error:
@@ -724,6 +743,7 @@ class _Command:
                     raise ControlError("Supervisor startup has no acquired process handle")
                 code = self.helper.wait(timeout=self._cleanup)
                 self._record = self._terminal(code)
+                ended = not self._container
                 started = (self._start_failure(self._record) is None
                            and not self._refused(self._record))
                 if self._record["state"] == "FAILED" and started:
@@ -759,7 +779,7 @@ class _Command:
                     raise ControlError("The container's runner disposal remains unconfirmed")
             except BaseException as error:
                 failures.append(error)
-        if not failures:
+        if not failures or ended:
             streams = (() if self.helper is None
                        else (self.helper.stdin, self.helper.stdout, self.helper.stderr))
             for stream in streams:

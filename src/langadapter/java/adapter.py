@@ -47,7 +47,9 @@ from langadapter.java._profile import COLLECTION_UNIT, SUPPORT, JavaProfile
 from langadapter.java._policy import POLICY_VERSION as VALIDITY_POLICY_VERSION
 from langadapter.versions import capability_runtime, facts_runtime, unknown
 from langadapter.java._env import JavaEnv, require_mounted_output
-from langadapter.java._build import Resolution, compile_suite, tool_environment
+from langadapter.java._build import (
+    BUILD_JDK, LAUNCHER_VARIABLES, Resolution, compile_suite, tool_environment,
+)
 from langadapter.runs import (
     ERROR,
     FAILED,
@@ -244,30 +246,32 @@ class JavaAdapter(JavaSources):
     # The JDK and the project
 
     def _jdk(self) -> jdk_module.Jdk:
-        """The context's JDK. A path that is no JDK is a request error. A
-        container probe that could not run raises OSError."""
+        """The context's JDK. A context that names none and a path that is no
+        JDK are request errors. A container probe that could not run raises
+        OSError."""
         self.context._require_execution()
-        path = self.context.interpreter.path or ""
+        if self._runtime_missing():
+            raise InvalidRequest("interpreter", self._runtime_missing_reason())
         found = self._read_jdk(strict=True)
         if found is None:
-            raise InvalidRequest("interpreter", f"no JDK at {path!r}")
+            raise InvalidRequest("interpreter", jdk_module.missing(self.context.interpreter.path))
         return found
 
     def _read_jdk(self, *, strict: bool = False) -> Optional[jdk_module.Jdk]:
-        """The context's JDK, read once, or None when it cannot have one or
-        has none. ``strict`` raises when a container probe could not run
-        (``read_in_container``)."""
+        """The context's JDK, read once, or None when it cannot have one, names
+        none or has none. ``strict`` raises when a container probe could not
+        run (``read_in_container``)."""
         self.context._require_execution()
         if self._found_jdk is not None:
             return self._found_jdk
-        if self._context_issue() or self.execution_setup_issue():
+        if self._context_issue() or self.execution_setup_issue() or self._runtime_missing():
             return None
-        path = self.context.interpreter.path or ""
+        path = self.context.interpreter.path
         if isinstance(self.context.execution, ContainerExecution):
             self._found_jdk = jdk_module.read_in_container(
                 path, self._executor, environment=self.context.environment, strict=strict)
         else:
-            self._found_jdk = jdk_module.read(path)
+            self._found_jdk = jdk_module.read(path, self.context.environment)
         return self._found_jdk
 
     def project(self) -> Resolution:
@@ -282,6 +286,8 @@ class JavaAdapter(JavaSources):
         setup_issue = self.execution_setup_issue()
         if setup_issue:
             return Resolution(Outcome.MISSING_SETUP, reason=setup_issue)
+        if self._runtime_missing():
+            return Resolution(Outcome.MISSING_SETUP, reason=self._runtime_missing_reason())
         if self._resolution is None:
             try:
                 jdk = self._jdk()
@@ -315,6 +321,11 @@ class JavaAdapter(JavaSources):
         """The context's JDK version, or None when the path is no JDK."""
         record = self._runtime_record()
         return facts_runtime(record) if record is not None else None
+
+    def _runtime_missing_reason(self) -> str:
+        """That the context names no JDK, with what to select."""
+        from langadapter.java._setup import _SELECT_JDK
+        return f"the context names no JDK: {_SELECT_JDK}"
 
     def _runtime_refusal(self) -> str:
         """Why no operation runs on the context's JDK (one below the supported
@@ -486,9 +497,7 @@ class JavaAdapter(JavaSources):
     def context_environment(cls, values, *, container=False):
         """build_java_home, maven and gradle as the variables Java operations read."""
         found = {}
-        for key, variable in (("build_java_home", "LANGADAPTER_BUILD_JAVA_HOME"),
-                              ("maven", "LANGADAPTER_MAVEN"),
-                              ("gradle", "LANGADAPTER_GRADLE")):
+        for key, variable in (("build_java_home", BUILD_JDK), *LAUNCHER_VARIABLES.items()):
             value = str(values.get(key) or "").strip()
             if value:
                 found[variable] = value
@@ -586,7 +595,7 @@ class JavaAdapter(JavaSources):
     def capabilities(self) -> CapabilityReport:
         """What this adapter can do for its context: the JDK, the resolved
         project and the pinned tools' jars, fetched into the cache if missing."""
-        path = self.context.interpreter.path or ""
+        path = getattr(self.context.interpreter, "path", None) or ""
         issue = self._context_issue()
         if issue:
             return CapabilityReport(
@@ -627,7 +636,7 @@ class JavaAdapter(JavaSources):
                          for name in CAPABILITIES)
 
         if jdk is None:
-            reason = f"no JDK at {path!r}"
+            reason = self._runtime_missing_reason() if self._runtime_missing() else jdk_module.missing(path)
             return report(Outcome.MISSING_SETUP, reason,
                           every(Availability.MISSING_SETUP, reason))
         resolution = self.project()
@@ -820,7 +829,7 @@ class JavaAdapter(JavaSources):
                 launch = _junit.launch(
                     jdk.tool("java"),
                     classpath,
-                    list(classes), scratch / "reports",
+                    list(classes), scratch / "reports", platform=tools.platform,
                     jvm_args=jvm_args,
                     system_properties=project.test_system_properties,
                     cwd=project.root, env=env, timeout=request.timeout_s,
@@ -926,6 +935,13 @@ class JavaAdapter(JavaSources):
         from langadapter.java._warmed import benchmark_warmed
         return benchmark_warmed(self, request)
 
+    def excluded_items(self, request: Any) -> Any:
+        """The target's excluded lines and branches, and with PIT the excluded
+        mutants of each catalogue (``langadapter.ExcludedItems``), by the rule
+        ``enum_default``, listed without running a test."""
+        from langadapter.java._exclusions import excluded_items
+        return excluded_items(self, request)
+
     def per_test_evidence(self, request: Any) -> Any:
         """The ``PerTestEvidence`` of a green run (``PerTestEvidenceRequest``):
         each test method's covered target lines and branches, time, and with a
@@ -950,6 +966,9 @@ class JavaAdapter(JavaSources):
         setup_issue = self.execution_setup_issue()
         if setup_issue:
             return OperatorCatalogue(engine, None, Outcome.MISSING_SETUP, setup_issue)
+        if self._runtime_missing():
+            return OperatorCatalogue(engine, None, Outcome.MISSING_SETUP,
+                                     self._runtime_missing_reason())
         environment = self.context.environment
         jdk = self._jdk()
         # A container project's JDK runs in the container, as the session's tools.

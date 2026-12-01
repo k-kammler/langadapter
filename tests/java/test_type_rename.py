@@ -1,12 +1,11 @@
-"""The one rename of a Java type, shared by the merge repair, pooled staging
-and ``source_analysis.rename_class``."""
+"""The one rename of a Java type, shared by the merge repair and
+``source_analysis.rename_class``."""
 from __future__ import annotations
 
 import pytest
 
 from langadapter.java import _collisions
 from langadapter.java.source_analysis import rename_class
-from langadapter.sources import PoolMember
 from langadapter.sources import SourceStatus
 
 RENAMED = [
@@ -73,18 +72,6 @@ def test_a_source_that_does_not_parse_is_reported_and_kept():
     assert rename_class(broken, "Helper", "Helper_2").status is SourceStatus.PARSE_ERROR
     same = rename_class("class Helper { }\n", "Helper", "Helper")
     assert same.completed and same.value == "class Helper { }\n"
-
-
-def test_a_pool_whose_type_cannot_be_renamed_safely_says_why():
-    from langadapter.java.source_analysis import static_operations
-
-    source = "package demo;\nclass CalcTest { void CalcTest() { } }\n"
-    observation = static_operations().stage_pool((
-        PoolMember("a", "CalcTest.java", source),
-        PoolMember("b", "CalcTest.java", source.replace("void CalcTest() { }", ""))))
-    assert observation.status is SourceStatus.UNSUPPORTED
-    assert observation.reason == ("CalcTest.java of suite a: the type CalcTest cannot be "
-                                  "renamed safely: a method is also named CalcTest")
 
 
 def test_a_merge_renames_the_second_class_by_the_same_rule():

@@ -554,7 +554,8 @@ def test_workers_get_timeout_evidence_env_and_baseline_snapshot(tmp_path, monkey
     live = Path(spec["clone_base"]) / "evidence_live"
     dirs = set()
     for env in envs:
-        assert env["LANGADAPTER_MUTATION_TARGET"] == "pkg/mod.py"
+        assert env["LANGADAPTER_JOURNAL_MODULE"] == "pkg/mod.py"
+        assert "LANGADAPTER_MUTATION_TARGET" not in env
         d = env["LANGADAPTER_TIMEOUT_EVIDENCE_DIR"]
         assert d.startswith(str(live))
         dirs.add(d)

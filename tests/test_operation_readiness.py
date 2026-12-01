@@ -173,7 +173,7 @@ def test_unknown_external_readiness_and_malformed_probe_remain_explicit(tmp_path
         adapter.probe_capabilities()
 
 
-@pytest.mark.parametrize("field", ["execution_kinds", "evidence_granularity", "resolution_methods"])
+@pytest.mark.parametrize("field", ["execution_kinds", "evidence_granularity"])
 @pytest.mark.parametrize("values", [None, "local", [""], [1], ["duplicate", "duplicate"]])
 def test_operation_metadata_requires_distinct_names(field, values):
     with pytest.raises(lb.InvalidRequest, match=field):

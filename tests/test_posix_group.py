@@ -5,12 +5,15 @@ nothing, and the observations record unconfirmed cleanup. A descendant
 that leaves the group is not seen, the route's stated limit."""
 from __future__ import annotations
 
+import collections
+import errno
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -160,3 +163,63 @@ def test_a_suite_run_records_the_unconfirmed_supervision(tmp_path):
     run = adapter.tests.run_suite(SuiteRunRequest(lb.Suite(str(tmp_path), ("test_one.py",)), 120))
     assert run.outcome is lb.Outcome.COMPLETED and run.counts.passed == 1
     assert run.identity.execution.supervision == "process_group_unconfirmed"
+
+
+def _states(pgid: int) -> list:
+    """The states of the processes in group ``pgid``, read from /proc."""
+    states = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(") ", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if int(fields[2]) == pgid:
+            states.append(fields[0])
+    return states
+
+
+@pytest.fixture
+def macos_killpg(monkeypatch):
+    """killpg as macOS answers it, in the route's module only: a group
+    without a live member answers EPERM while its members wait to be reaped,
+    since XNU's killpg1 skips them and finds no member, where Linux counts
+    them. The first two calls on such a group answer EPERM, later calls as
+    Linux does. A group with no process left also answers EPERM for those
+    two calls, where XNU answers ESRCH, which only delays the check that it
+    is empty. The calls answered, by group."""
+    answered = collections.Counter()
+
+    def killpg(pgid, sig):
+        if answered[pgid] < 2 and all(state == "Z" for state in _states(pgid)):
+            answered[pgid] += 1
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        os.killpg(pgid, sig)
+
+    stand_in = types.ModuleType("os")
+    stand_in.__dict__.update(vars(os))
+    stand_in.killpg = killpg
+    monkeypatch.setattr(_posix_group, "os", stand_in)
+    return answered
+
+
+def test_a_command_that_ended_is_finished_when_its_group_answers_eperm(macos_killpg):
+    """A command's end is no cleanup failure when its group answers EPERM to
+    the last signal and to the check that it is empty, as on macOS."""
+    completed = _process_tree.run(["sh", "-c", "exit 3"], timeout=30)
+    assert completed.returncode == 3 and list(macos_killpg.values()) == [2]
+
+
+@pytest.mark.parametrize("body, timeout, outcome", [
+    ("assert True", 120, lb.Outcome.COMPLETED),
+    ("time.sleep(300)", 10, lb.Outcome.TIMED_OUT),
+])
+def test_a_suite_run_keeps_its_outcome_when_the_group_answers_eperm(tmp_path, macos_killpg,
+                                                                   body, timeout, outcome):
+    """A suite run that completes, and one that reaches its timeout, keep
+    their outcome when their groups answer EPERM once their members ended."""
+    (tmp_path / "test_one.py").write_text(f"import time\n\n\ndef test_one():\n    {body}\n",
+                                          encoding="utf-8")
+    adapter = lb.create("python", lb.ProjectContext(str(tmp_path), lb.Interpreter(path=sys.executable)))
+    run = adapter.tests.run_suite(SuiteRunRequest(lb.Suite(str(tmp_path), ("test_one.py",)), timeout))
+    assert run.outcome is outcome, run.reason
+    assert macos_killpg

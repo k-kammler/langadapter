@@ -17,7 +17,6 @@ from langadapter.mutation import (
 )
 from langadapter.python.adapter import PythonAdapter
 from langadapter.runs import BenchmarkRequest, PerTestEvidenceRequest, SuiteRunRequest
-from langadapter.sources import PoolMember
 from langadapter.suites import LineItem
 
 from langadapter.c import _mull
@@ -153,6 +152,27 @@ def test_a_src_layout_imports_its_package_from_src(project, python_adapter, suit
     assert run.outcome is la.Outcome.COMPLETED, run.reason_text(None)
     assert sorted(t.test.qualname for t in run.tests) == ["test_clamp_below", "test_clamp_inside"]
     assert run.coverage.target.path == SRC_TARGET and run.coverage.covered
+
+
+def test_python_tests_of_a_target_that_does_not_compile_fail_the_collection(
+        project, python_adapter, suite):
+    """Python tests whose extension's C file stopped compiling fail their
+    collection with the compile_error diagnostic, as when a Python target
+    does not import."""
+    from langadapter.runs import RunDiagnostic
+
+    root = project("calc_ext")
+    c = python_adapter(root)
+    tests = suite(TESTS, "test__calc.py")
+    first = c.run_suite(SuiteRunRequest(tests, timeout_s=180))
+    assert first.outcome is la.Outcome.COMPLETED, first.reason_text(None)
+    target = root / TARGET
+    target.write_text(target.read_text(encoding="utf-8") + "\nlong broken(void) { return 1 }\n",
+                      encoding="utf-8")
+    run = c.run_suite(SuiteRunRequest(tests, timeout_s=180))
+    assert run.outcome is la.Outcome.COLLECTION_FAILED, run.reason
+    assert run.reason == f"the target {TARGET} does not compile with its build's flags"
+    assert run.diagnostics == (RunDiagnostic("compile_error", run.reason),)
 
 
 @pytest.mark.parametrize("settings", [{"c_target": SRC_TARGET}, {}])
@@ -748,7 +768,7 @@ def test_the_source_operations_of_python_tests_are_pythons(project, python_adapt
     assert "def test_clamp_inside():" in pruned.source
 
 
-def test_a_pooled_kill_of_python_tests_goes_to_its_suite(project, python_adapter):
+def test_a_kill_by_a_python_test_goes_to_its_suite(project, python_adapter):
     adapter = python_adapter(project("calc_ext"))
     killer = la.TestId(file="test__calc_001.py", qualname="test_clamp_below")
     text = adapter.test_id_text(killer)
@@ -759,25 +779,22 @@ def test_a_pooled_kill_of_python_tests_goes_to_its_suite(project, python_adapter
 
 
 @needs_mull
-def test_a_real_pools_python_kills_go_to_the_suite_whose_test_made_them(
+def test_each_python_suite_measured_alone_keeps_its_own_kills(
         project, python_adapter, tmp_path):
-    """A staged pool of two Python suites whose tests share their names, run
-    through Mull: each kill goes to the suite whose file holds the killing
-    test."""
-    from test_mutation import assert_pooled_kills
+    """Two Python suites whose tests share their names, each measured alone
+    through Mull under its own file name: each kill goes to the suite whose
+    file holds the killing test."""
+    from test_mutation import assert_suite_kills, suites_alone
 
     adapter = python_adapter(project("calc_ext"))
     second = TESTS.replace("_calc.clamp(5, 0, 10) == 5", "_calc.clamp(15, 0, 10) == 10")
-    pool = adapter.stage_pool([PoolMember("s1", "test__calc.py", TESTS),
-                               PoolMember("s2", "test__calc.py", second)])
-    pool_dir = tmp_path / "pool"
-    pool_dir.mkdir()
+    files = {"test__calc_1.py": 1, "test__calc_2.py": 2}
     with adapter.mutations.open_session(_mull.ENGINE, workers=2) as session:
-        run = session.run(MutationRequest(target=TARGET, suite=pool.write(str(pool_dir)),
-                                          attribution="all"))
-    assert run.outcome is la.Outcome.COMPLETED, run.reason
-    assert_pooled_kills(adapter, run, {"test__calc_s1.py": 1, "test__calc_s2.py": 2},
-                        ("test_clamp_below", "test_clamp_inside"))
+        runs = [session.run(MutationRequest(target=TARGET, suite=suite, attribution="all"))
+                for suite in suites_alone(tmp_path, {"test__calc_1.py": TESTS,
+                                                     "test__calc_2.py": second})]
+    assert [run.outcome for run in runs] == [la.Outcome.COMPLETED] * 2, [run.reason for run in runs]
+    assert_suite_kills(adapter, runs, files, ("test_clamp_below", "test_clamp_inside"))
 
 
 @needs_mull
@@ -819,7 +836,6 @@ def test_head_with_flag():
     assert every.row["native_status"] == "killed"
     assert every.killers == ("test__calc.test_head_with_flag",)
     assert every.row["crashed_in"] == ["test__calc.test_head_without_flag"]
-    assert "killers_incomplete" not in every.row
     # The Python adapter retains a crashed run's scratch, with its receipt
     # outside it. Neither stays.
     del runs, first, every, session
@@ -965,3 +981,34 @@ def test_an_extensions_timing_through_a_container_says_its_runner_runs_there(
     assert timed.outcome is la.Outcome.MISSING_SETUP, timed.reason
     assert timed.includes.startswith("the runner's process in the container"), timed
     assert "the container runtime's execution overhead" in timed.includes
+
+
+@pytest.mark.parametrize("system, flags", [
+    ("linux", ["-shared"]),
+    ("macos", ["-bundle", "-undefined", "dynamic_lookup"]),
+])
+def test_the_counters_helper_links_as_a_bundle_on_macos(tmp_path, monkeypatch, system, flags):
+    """The counters helper, a Python extension, links with -shared on Linux
+    and on macOS as a bundle whose Python symbols the interpreter provides."""
+    import json
+    import subprocess
+    from types import SimpleNamespace
+
+    from langadapter.c import _extension, _toolchain
+
+    monkeypatch.setattr(_toolchain, "system", lambda: system)
+    started = []
+
+    def run(argv, timeout):
+        started.append(argv)
+        answer = json.dumps({"include": ["inc"], "suffix": ".so"}) if "-c" in argv else ""
+        return subprocess.CompletedProcess(argv, 0, answer, "")
+
+    harness = object.__new__(_extension.Harness)
+    harness._helper = None
+    harness.plugin = tmp_path
+    harness.adapter = SimpleNamespace(context=SimpleNamespace(
+        interpreter=SimpleNamespace(path="python")), _run=run,
+        _toolchain=lambda: SimpleNamespace(compiler="gcc-14"))
+    assert harness.counters_helper() is None
+    assert started[1][:len(flags) + 3] == ["gcc-14", *flags, "-fPIC", "-O1"]

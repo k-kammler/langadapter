@@ -684,9 +684,8 @@ def test_a_mutation_session_mutates_the_copy(installed, monkeypatch, options):
     run = _mutated(installed, monkeypatch, "path", **options)
     assert run.outcome is Outcome.COMPLETED, run.reason
     assert run.score() == 100.0
-    # The origin run's time is reported apart, and a derived result has none.
+    # The origin run's time is reported apart.
     assert run.origin_run_s > 0
-    assert run.derive_for_tests([], covered_lines=[]).origin_run_s is None
 
 
 @pytest.mark.mutation_tool

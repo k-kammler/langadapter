@@ -340,14 +340,14 @@ def test_the_engine_and_the_container_runner_move_the_same_entries(tmp_path):
         assert module._clone_pythonpath(pythonpath, project, clone, ("src",)) == expected
 
 
-# The instrument: the suite's setup files carry it into every run, Cosmic
-# Ray's too, and the mutation result records it as the suite run does.
+# A setup file that holds an earlier suite's instrument is the project's own,
+# in the mutation run as in the suite run.
 
 @pytest.mark.mutation_tool
 @pytest.mark.skipif(not _cosmic_ray_runs(), reason="needs cosmic-ray beside the interpreter")
-def test_a_mutation_run_records_the_instrument_its_suite_carries(tmp_path):
-    """The mutation result's identity named no instrument although every
-    mutant's run had the one the suite's setup file carries."""
+def test_a_mutation_run_names_no_instrument_for_a_setup_file_that_holds_one(tmp_path):
+    """Neither the suite run nor the mutation run names an instrument for a
+    setup file that holds the one earlier generated suites carried."""
     adapter, _suite = _project(tmp_path, ENVIRONMENT)
     tests = Path(adapter.context.root) / "tests"
     assert adapter.prepare_suite(str(tests)).outcome is Outcome.COMPLETED
@@ -357,13 +357,13 @@ def test_a_mutation_run_records_the_instrument_its_suite_carries(tmp_path):
     suite = lb.Suite(str(tests), ("test_arith.py",), setup_files=("conftest.py",))
     normal = adapter.run_suite(SuiteRunRequest(suite, timeout_s=120))
     assert normal.outcome is Outcome.COMPLETED, normal.output
-    assert normal.side_effects.instrument is not None
+    assert normal.side_effects.instrument is None
     with adapter.open_mutation_session() as session:
         run = session.run(MutationRequest(
             target="arith.py", suite=suite,
             catalogue=Catalogue(operators=("core/ReplaceBinaryOperator_Add_Sub",))))
     assert run.outcome is Outcome.COMPLETED, run.reason
-    assert run.identity.observation.instrument == normal.side_effects.instrument
+    assert run.identity.observation.instrument is None
 
 
 # The origin check runs where the first mutants run (a worker's clone) and

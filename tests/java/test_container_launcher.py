@@ -26,7 +26,7 @@ def test_container_argument_contents_translate_paths_before_joining(tmp_path):
     container = LauncherContainer(tmp_path)
     jars = [str(tmp_path / "lib" / "first.jar"), "/opt/lib/second.jar"]
     arguments = _junit.arguments(
-        jars, ["demo.Example"], tmp_path / "reports", executor=container,
+        jars, ["demo.Example"], tmp_path / "reports", platform=_junit.DEFAULT_PLATFORM, executor=container,
         jvm_args=[f"-javaagent:{tmp_path}/agent.jar=destfile={tmp_path}/coverage.exec"],
         system_properties={"fixture": str(tmp_path / "fixture.txt")})
     assert arguments[arguments.index("-cp") + 1] == "/workzone/lib/first.jar:/opt/lib/second.jar"
@@ -40,7 +40,7 @@ def test_container_launch_uses_selected_executor_and_container_argument_file(tmp
     container = LauncherContainer(tmp_path)
     launch = _junit.launch(
         "/opt/jdk/bin/java", [str(tmp_path / "classes")], ["demo.Example"],
-        tmp_path / "reports", cwd="/project", env={"JAVA_EXTRA": "selected"},
+        tmp_path / "reports", platform=_junit.DEFAULT_PLATFORM, cwd="/project", env={"JAVA_EXTRA": "selected"},
         timeout=13, executor=container)
     assert launch.returncode == 0
     assert launch.output == "selected output"
@@ -57,7 +57,7 @@ def test_unmounted_report_path_is_refused_before_writes_or_execution(tmp_path):
     container = LauncherContainer(zone)
     reports = tmp_path / "foreign" / "reports"
     with pytest.raises(OSError, match="work folder"):
-        _junit.launch("/opt/jdk/bin/java", [], [], reports, executor=container,
+        _junit.launch("/opt/jdk/bin/java", [], [], reports, platform=_junit.DEFAULT_PLATFORM, executor=container,
                       cwd="/project", env={}, timeout=1)
     assert not reports.parent.exists()
     assert not container.calls
@@ -68,7 +68,7 @@ def test_argument_file_cannot_escape_mount_when_reports_are_zone_root(tmp_path):
     zone.mkdir()
     container = LauncherContainer(zone)
     with pytest.raises(OSError, match="work folder"):
-        _junit.launch("/opt/jdk/bin/java", [], [], zone, executor=container,
+        _junit.launch("/opt/jdk/bin/java", [], [], zone, platform=_junit.DEFAULT_PLATFORM, executor=container,
                       cwd="/project", env={}, timeout=1)
     assert not (tmp_path / "zone.args").exists()
     assert not container.calls
@@ -90,7 +90,7 @@ def test_timeout_preserves_output_and_written_reports(tmp_path, monkeypatch, out
                         "run", timeout)
     execution = {} if native else {"executor": container}
     observed = _junit.launch("/opt/jdk/bin/java", [], [], tmp_path / "reports",
-                             cwd="/project", env={}, timeout=1, **execution)
+                             platform=_junit.DEFAULT_PLATFORM, cwd="/project", env={}, timeout=1, **execution)
     expected = "".join(value.decode() if isinstance(value, bytes) else value or ""
                        for value in (output, stderr))
     assert observed.timed_out
@@ -101,7 +101,8 @@ def test_timeout_preserves_output_and_written_reports(tmp_path, monkeypatch, out
 
 def test_native_argument_contents_keep_host_classpath_and_paths(tmp_path):
     classpath = [str(tmp_path / "classes"), str(tmp_path / "library.jar")]
-    arguments = _junit.arguments(classpath, ["Example"], tmp_path / "reports")
+    arguments = _junit.arguments(classpath, ["Example"], tmp_path / "reports",
+                                 platform=_junit.DEFAULT_PLATFORM)
     assert arguments[arguments.index("-cp") + 1] == os.pathsep.join(classpath)
     assert f"--reports-dir={tmp_path / 'reports'}" in arguments
 
@@ -115,7 +116,7 @@ def test_native_launch_still_uses_process_tree(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_process_tree, "run", run)
     result = _junit.launch("java", [], ["Example"], tmp_path / "reports",
-                           cwd=str(tmp_path), env={}, timeout=5)
+                           platform=_junit.DEFAULT_PLATFORM, cwd=str(tmp_path), env={}, timeout=5)
     assert result.returncode == 1
     assert result.output == "failed testdiagnostic"
     assert calls[0][0] == ["java", f"@{tmp_path / 'reports.args'}"]
@@ -157,8 +158,62 @@ public class Example {
                           executor=container_executor, scratch=root / "tools")
     assert all(path.startswith("/workzone/") for path in tools.jars)
     result = _junit.launch(java, [*tools.jars, str(classes), *project_jars], ["Example"],
-                           root / "reports", executor=container_executor, cwd="/workzone", env={},
+                           root / "reports", platform=tools.platform, executor=container_executor,
+                           cwd="/workzone", env={},
                            system_properties={"fixture": "selected"}, timeout=60)
     assert not result.timed_out
     assert result.returncode == 1, result.output
     assert sorted(case.outcome for case in _junit.read_reports(result.reports)) == ["failed", "passed"]
+
+
+#: What follows the launcher class in every run's arguments.
+OPTIONS = ["--disable-banner", "--disable-ansi-colors", "--details=none", "--fail-if-no-tests"]
+
+
+@pytest.mark.parametrize("platform, subcommand", [
+    ("1.4.2", []),
+    ("1.9.2", []),
+    ("1.10.0", ["execute"]),
+    ("1.14.4", ["execute"]),
+    ("6.1.3", ["execute"]),
+])
+def test_the_launcher_takes_execute_from_platform_1_10_and_flat_options_before(
+        tmp_path, platform, subcommand):
+    """The console launcher has the subcommand execute from JUnit Platform
+    1.10 on, and before it takes the same options flat."""
+    arguments = _junit.arguments(["classes"], ["demo.Example"], tmp_path / "reports",
+                                 platform=platform)
+    start = arguments.index("org.junit.platform.console.ConsoleLauncher") + 1
+    assert arguments[start:] == [
+        *subcommand, *OPTIONS, f"--reports-dir={tmp_path / 'reports'}",
+        "--config=junit.jupiter.execution.parallel.enabled=false", "--select-class=demo.Example"]
+
+
+def test_the_default_platform_keeps_its_arguments(tmp_path):
+    """A project on the default JUnit Platform, as every JUnit 4 project
+    without one, gets the arguments it always got."""
+    reports = tmp_path / "reports"
+    assert _junit.DEFAULT_PLATFORM == "1.14.4"
+    arguments = _junit.arguments(["classes"], ["demo.Example"], reports,
+                                 platform=_junit.DEFAULT_PLATFORM)
+    assert arguments[arguments.index("org.junit.platform.console.ConsoleLauncher"):] == [
+        "org.junit.platform.console.ConsoleLauncher", "execute", "--disable-banner",
+        "--disable-ansi-colors", "--details=none", "--fail-if-no-tests",
+        f"--reports-dir={reports}", "--config=junit.jupiter.execution.parallel.enabled=false",
+        "--select-class=demo.Example"]
+
+
+@pytest.mark.parametrize("jar", ["junit-platform-engine-1.3.2.jar", "junit-jupiter-api-5.3.2.jar"])
+def test_a_platform_before_1_4_is_missing_setup_before_any_download(monkeypatch, jar):
+    """A project on JUnit Platform 1.3 or older, whose console launcher lacks
+    options every run passes, is refused before the launcher is fetched."""
+    def no_download(*args, **kwargs):
+        pytest.fail("a refused platform fetched a jar")
+
+    monkeypatch.setattr(_tools, "jar", no_download)
+    with pytest.raises(_tools.ToolUnavailable) as refused:
+        _junit.toolset([f"/lib/{jar}"], {})
+    assert str(refused.value) == (
+        "the project's JUnit Platform 1.3.2 is older than 1.4, the oldest whose console "
+        "launcher takes the options every run passes (--fail-if-no-tests and "
+        "--disable-banner): use JUnit 5.4 or newer")

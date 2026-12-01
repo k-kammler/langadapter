@@ -56,19 +56,45 @@ def test_the_external_toy_adapter_keeps_the_contract(toy, tmp_path):
     assert check_adapter(example) == ()
 
 
-def test_a_setting_of_an_unknown_kind_is_a_problem(toy, tmp_path, monkeypatch):
-    """A project setting whose kind is none of the four is named, while the
-    dataclass itself takes it."""
+def test_a_setting_of_an_unknown_kind_is_refused_where_it_is_made():
+    """ProjectSetting refuses a kind that is none of the four, naming the
+    setting, so an adapter declaring one does not load."""
     from langadapter.adapter import ProjectSetting
 
-    (tmp_path / "test_math.toy").write_text(TOY_TESTS, encoding="utf-8")
-    monkeypatch.setattr(toy.ToyAdapter, "project_settings", (
-        ProjectSetting("node", "The node program", "program"),
-        ProjectSetting("toy_home", "The Toy's directory", "path")))
-    example = _example("toy", tmp_path, "test_math.toy", {"adds": "passed"})
-    assert check_adapter(example) == (
-        "project_settings: the kind 'program' of node is not path, executable, choice or "
-        "text",)
+    with pytest.raises(lb.InvalidRequest) as refused:
+        ProjectSetting("node", "The node program", "program")
+    assert str(refused.value) == ("kind: the kind 'program' of node is not path, executable, "
+                                  "choice or text")
+    assert ProjectSetting("toy_home", "The Toy's directory", "path").kind == "path"
+
+
+def test_a_coverage_observation_without_statements_is_a_problem(tmp_path):
+    """An adapter whose coverage of the example's target names no statements,
+    though the file holds code, is named by both checks: such coverage shows
+    nothing of the coverage hook."""
+    steps = Path(lb.__file__).parent / "tutorial" / "example" / "steps"
+    spec = importlib.util.spec_from_file_location("toy_no_statements", steps / "06_versions.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class NoStatements(module.ToyAdapter):
+        def _observed(self, name, functions, trace):
+            return replace(super()._observed(name, functions, trace), statements=(),
+                           covered=(), branches=(), taken=())
+
+    for name in ("calc.toy", "test_calc.toy"):
+        shutil.copy(steps.parent / "project" / name, tmp_path / name)
+    lb.register("toy_no_statements", [".toy"], NoStatements)
+    try:
+        example = _example("toy_no_statements", tmp_path, "test_calc.toy", {},
+                           coverage_target="calc.toy")
+        problem = ("coverage run: the coverage of calc.toy holds no statements. A coverage "
+                   "target is a source file with code, and its coverage names that code's "
+                   "statements")
+        assert problem in check_adapter(example)
+        assert problem in compare_runs(example)
+    finally:
+        lb.unregister("toy_no_statements")
 
 
 def test_a_suite_outside_the_project_returns_its_problems(toy, tmp_path):

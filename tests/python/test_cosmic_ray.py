@@ -138,6 +138,140 @@ def test_the_origin_check_keeps_each_path_one_argument(tmp_path):
     assert (tmp_path / "scratch dir's" / "origin.xml").is_file()
 
 
+#: A stand-in for the shell's ulimit that reads a hard limit of unlimited and
+#: a soft limit of 256, and refuses a raise to 49152 as macOS refuses one
+#: above kern.maxfilesperproc.
+REFUSING_ULIMIT = (
+    'ulimit() {\n'
+    '  case "$*" in\n'
+    '    -Hn) echo unlimited ;;\n'
+    '    -Sn) echo 256 ;;\n'
+    '    "-S -n 49152") echo "ulimit: open files: cannot modify limit: Invalid argument" >&2\n'
+    '      return 1 ;;\n'
+    '    *) command ulimit "$@" ;;\n'
+    '  esac\n'
+    '}\n')
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the shell wrapper runs on POSIX hosts")
+def test_a_refused_raise_on_a_mac_ends_the_check_before_the_first_mutant(tmp_path, monkeypatch):
+    """On macOS the check run before the first mutant starts through the
+    per-run wrapper. A raise of the open-file limit that the system refuses
+    ends it with a reason that names the limit asked for, the hard limit,
+    kern.maxfilesperproc and the shell's error."""
+    monkeypatch.setattr(engine_module, "_platform", lambda: "darwin", raising=False)
+    monkeypatch.setattr(engine_module, "_open_files_ceiling", lambda: 49152, raising=False)
+    root = tmp_path / "proj"
+    _project(root, root / "tests")
+    engine = _engine(_adapter(root), {})
+    prefix = engine_module._write_per_run_wrapper(tmp_path / "session", sys.executable)
+    wrapper = tmp_path / "session" / "_cr_fdlimit_run.sh"
+    wrapper.write_text(wrapper.read_text(encoding="utf-8").replace(
+        "#!/bin/sh\n", "#!/bin/sh\n" + REFUSING_ULIMIT, 1), encoding="utf-8")
+    command = shlex.join([*prefix, sys.executable, "-m", "pytest",
+                          (root / "tests" / "test_arith.py").as_posix(), "-q",
+                          "-p", "no:cacheprovider"])
+    with pytest.raises(engine_module.OriginRefused) as refused:
+        engine._origin_check(command, target=str(root / "arith.py"), root=str(root),
+                             cwd=str(root), env=dict(os.environ, PYTHONPATH=str(root)),
+                             scratch=tmp_path / "scratch", timeout=120,
+                             files=("test_arith.py",))
+    assert str(refused.value) == (
+        "the open-file limit could not be raised in the check run before the first "
+        "mutant: ulimit: open files: cannot modify limit: Invalid argument | The "
+        "open-file limit asked for is 49152, the hard limit is unlimited and "
+        "kern.maxfilesperproc is 49152.")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the shell wrapper runs on POSIX hosts")
+def test_a_check_run_ending_with_71_on_a_mac_is_no_refused_raise(tmp_path, monkeypatch):
+    """Status 71, which a project's code can also end with, is no refused
+    raise by itself: the refusal's reason needs the wrapper's line on the
+    limits."""
+    monkeypatch.setattr(engine_module, "_platform", lambda: "darwin")
+    monkeypatch.setattr(engine_module, "_open_files_ceiling", lambda: 49152)
+    root = tmp_path / "proj"
+    _project(root, root / "tests")
+    (root / "tests" / "conftest.py").write_text("import os\n\nos._exit(71)\n", encoding="utf-8")
+    engine = _engine(_adapter(root), {})
+    prefix = engine_module._write_per_run_wrapper(tmp_path / "session", sys.executable)
+    command = shlex.join([*prefix, sys.executable, "-m", "pytest",
+                          (root / "tests" / "test_arith.py").as_posix(), "-q",
+                          "-p", "no:cacheprovider"])
+    with pytest.raises(engine_module.OriginRefused) as refused:
+        engine._origin_check(command, target=str(root / "arith.py"), root=str(root),
+                             cwd=str(root), env=dict(os.environ, PYTHONPATH=str(root)),
+                             scratch=tmp_path / "scratch", timeout=120,
+                             files=("test_arith.py",))
+    assert "open-file limit" not in str(refused.value)
+
+
+def test_a_mac_session_carries_each_linker_variable_of_the_normal_run(tmp_path, monkeypatch):
+    """On macOS the session's environment also holds each DYLD_ variable of
+    the normal run's test process under its carrier name: from
+    python_test_environment, from the context's environment, an empty value
+    included, and from the calling process. On Linux there is no carrier."""
+    monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/inherited")
+    root = tmp_path / "proj"
+    _project(root, root / "tests")
+    context = lb.ProjectContext(
+        root=str(root), interpreter=lb.Interpreter(path=sys.executable),
+        test_framework=lb.TestFrameworkConfig("isolated"),
+        environment={**PythonAdapter.context_environment(
+            {"python_test_environment": "DYLD_LIBRARY_PATH=lib"}), "DYLD_FRAMEWORK_PATH": ""})
+    adapter = PythonAdapter(context)
+    engine = _engine(adapter, {})
+    normal = {name: value for name, value in adapter._build_env(str(root)).items()
+              if name.startswith("DYLD_")}
+    assert normal == {"DYLD_LIBRARY_PATH": "lib", "DYLD_FRAMEWORK_PATH": "",
+                      "DYLD_FALLBACK_LIBRARY_PATH": "/inherited"}
+    for platform, carried in (("darwin", normal), ("linux", {})):
+        monkeypatch.setattr(engine_module, "_platform", lambda: platform, raising=False)
+        env = engine._build_env(root)
+        assert {name[len("LANGADAPTER_CARRIED_"):]: value for name, value in env.items()
+                if name.startswith("LANGADAPTER_CARRIED_")} == carried
+
+
+#: A test that passes when its process has the context's linker variables
+#: and no carrier.
+LINKER_TEST = ("import os\n\n\n"
+               "def test_the_linker_variables():\n"
+               "    assert os.environ.get('DYLD_LIBRARY_PATH') == 'lib'\n"
+               "    assert os.environ.get('DYLD_FRAMEWORK_PATH') == ''\n"
+               "    assert not [name for name in os.environ\n"
+               "                if name.startswith('LANGADAPTER_CARRIED_')]\n")
+
+
+@pytest.mark.mutation_tool
+@needs_cosmic_ray
+@pytest.mark.skipif(os.name == "nt", reason="the shell wrapper runs on POSIX hosts")
+def test_a_mac_sessions_mutant_runs_get_the_normal_runs_linker_variables(tmp_path, monkeypatch):
+    """On macOS the per-run wrapper's shell starts without DYLD_ variables,
+    here through a line at its start that removes them. The tests of the
+    check run and of each mutant run still get the context's and no carrier."""
+    monkeypatch.setattr(engine_module, "_platform", lambda: "darwin", raising=False)
+    text = engine_module._per_run_wrapper_text
+    monkeypatch.setattr(engine_module, "_per_run_wrapper_text", lambda *args, **kwargs: text(
+        *args, **kwargs).replace(
+            "#!/bin/sh\n", "#!/bin/sh\nunset DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH\n", 1))
+    root = tmp_path / "proj"
+    _project(root, root / "tests")
+    (root / "tests" / "test_linker.py").write_text(LINKER_TEST, encoding="utf-8")
+    context = lb.ProjectContext(
+        root=str(root), interpreter=lb.Interpreter(path=sys.executable),
+        test_framework=lb.TestFrameworkConfig("isolated"),
+        environment={"DYLD_LIBRARY_PATH": "lib", "DYLD_FRAMEWORK_PATH": ""})
+    engine = _engine(PythonAdapter(context), {})
+    with engine.session(project_root=root, workers=1) as session:
+        truncated = session.run(
+            target=root / "arith.py", test_dir=root / "tests",
+            per_mutant_timeout=60, wall_clock_timeout=600, operators=OPERATORS)
+        matrix = _matrix(engine, root, root / "arith.py")
+    assert truncated is False
+    summary = matrix["summary"]
+    assert (summary["detected"], summary["survived"], summary["untested"]) == (1, 1, 0)
+
+
 @pytest.mark.mutation_tool
 @needs_cosmic_ray
 def test_a_run_in_the_context_interpreter_classifies_each_mutant(tmp_path):
@@ -419,7 +553,7 @@ def test_a_local_run_journals_and_names_the_hanging_test(
     (tests / "test_arith.py").write_text(HANG_TESTS, encoding="utf-8")
     adapter = _adapter(root)
     _setup_test_env(adapter, str(tests), str(root))
-    engine = _engine(adapter, {"_journal_plugin": True})
+    engine = _engine(adapter, {})
     with engine.session(project_root=root, workers=workers) as session:
         session.run(
             target=root / "arith.py", test_dir=tests,
@@ -460,7 +594,7 @@ def test_a_local_run_observes_the_test_a_mutant_ended(tmp_path):
     (tests / "test_guard.py").write_text(CRASH_TESTS, encoding="utf-8")
     adapter = _adapter(root)
     _setup_test_env(adapter, str(tests), str(root))
-    engine = _engine(adapter, {"_journal_plugin": True})
+    engine = _engine(adapter, {})
     with engine.session(project_root=root, workers=1) as session:
         session.run(
             target=root / "guard.py", test_dir=tests,

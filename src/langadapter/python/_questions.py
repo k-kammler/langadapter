@@ -22,11 +22,32 @@ TOOLS_SCRIPT = ("import importlib.util, sys; print(' '.join(m for m in sys.argv[
 #: The modules a run imports in the project's interpreter, by their packages.
 _TOOLS = {module: name for name, module in TOOL_MODULES.items()}
 _SCRIPT = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+#: Apple's python3 on macOS. Without the Command Line Tools it is a stub that
+#: opens an installation dialog when it runs.
+APPLE_PYTHON = "/usr/bin/python3"
+
+
+def _platform() -> str:
+    """This host's ``sys.platform``, read through this function so that a
+    test can set it."""
+    return sys.platform
+
+
+def _apple_stub(probe: Any, executable: str) -> bool:
+    """Whether ``executable`` is Apple's python3 on a Mac without the
+    Command Line Tools, where ``xcode-select -p`` fails."""
+    if _platform() != "darwin" or os.path.normpath(executable) != os.path.normpath(APPLE_PYTHON):
+        return False
+    done = probe.run(["/usr/bin/xcode-select", "-p"], 30)
+    return done is None or done[0] != 0
 
 
 def python_version(probe: Any, executable: str) -> Optional[str]:
     """The version ``executable`` reports (``3.12.4``), or None when it does
-    not run."""
+    not run. Apple's python3 without the Command Line Tools does not run
+    (``_apple_stub``)."""
+    if _apple_stub(probe, executable):
+        return None
     done = probe.run([executable, "-c", VERSION_SCRIPT], 30)
     return done[1].strip() if done is not None and done[0] == 0 else None
 

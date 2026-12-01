@@ -19,8 +19,9 @@ environments stay, and one that no run uses may be removed.
 ## Test operations
 
 `adapter.tests` is the typed entry point for `run_suite`, `collect_suite`,
-`run_as_delivered`, `benchmark`, `benchmark_warmed`, `profile_suite` and
-`per_test_evidence`.
+`run_as_delivered`, `benchmark`, `benchmark_warmed`, `profile_suite`,
+`per_test_evidence` and `excluded_items`, which lists the target's
+[excluded items](excluded-items.md#python).
 It takes the requests from `langadapter.runs` and returns what the tools
 observed. The adapter's own methods, such as `adapter.run_suite`, are the
 language-specific operations these groups call, and can be used directly.
@@ -141,3 +142,27 @@ saved kill matrix: each kill's killing tests, as the run recorded them, and
 the test a crash ended in. It runs no measurement and derives no score. It
 reports named killers it cannot attribute uniquely, and crash observations
 never become kill items.
+
+## macOS
+
+What differs from Linux:
+
+- Each mutant's test run asks for an open-file limit of 65536 bounded by
+  the hard limit and by the kernel's `kern.maxfilesperproc`, which the
+  adapter reads with `/usr/sbin/sysctl`. When that cannot be read, the run
+  asks for 65536 bounded by the hard limit, as on Linux. When macOS refuses
+  the limit, the mutation run ends before its first mutant with
+  `infrastructure_failure`, and its reason names the limit asked for, the
+  hard limit, `kern.maxfilesperproc` and the error.
+- Each mutant run's tests get the variables whose names start with `DYLD_`
+  that the normal run's tests get, from the context's environment,
+  `python_test_environment` or the calling process. macOS removes such
+  variables when `/bin/sh` starts, which starts each mutant run. So the
+  session carries each past that shell, and the mutant run sets it back
+  before its tests start, which see no other variable of that carry. With
+  Apple's `/usr/bin/python3` as the project's interpreter, macOS removes
+  them from the normal run and from each mutant run alike.
+- Without the Command Line Tools, where `xcode-select -p` fails,
+  `/usr/bin/python3` opens an installation dialog when it starts. The setup
+  questions then neither offer nor start it, and an answer that names it is
+  refused as an interpreter that does not run.

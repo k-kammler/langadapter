@@ -89,8 +89,7 @@ from langadapter.python._plugins import (
     run_record_text, render,
 )
 from langadapter.python._runs import (
-    FILE_ATTRIBUTION, identify_test, carried_instrument,
-    loaded_setup_files,
+    FILE_ATTRIBUTION, identify_test,
 )
 from langadapter.python._cr_session_runner import (
     WORKER_SECRET, _clone_one, _clone_pythonpath, _wait_for_worker, http_exec_command,
@@ -219,17 +218,62 @@ def _auxiliary_worker_plan(
 #: bounded by the hard limit (``_cr_session_runner._OPEN_FILES_TARGET``).
 TEST_OPEN_FILES = 65536
 
+#: The per-run wrapper's exit status on macOS when the system refuses its
+#: raise of the open-file limit, and the start of the line it prints then
+#: (``_mac_open_files_text``).
+_OPEN_FILES_REFUSED = 71
+_OPEN_FILES_LINE = "The open-file limit asked for is "
 
-def wrapped_open_file_limit(soft: int, hard: int) -> int:
+
+#: The prefix of a dynamic linker variable's carrier on macOS, where the
+#: per-run wrapper's shell starts without those variables
+#: (``_per_run_wrapper_text``).
+_CARRIER = ENV_PREFIX + "CARRIED_"
+
+
+def _platform() -> str:
+    """This host's ``sys.platform``, read through this function so that a
+    test can set it."""
+    return sys.platform
+
+
+def _carried(env: Dict[str, str]) -> List[str]:
+    """The dynamic linker variables of ``env`` that a session carries on
+    macOS: the names that start with ``DYLD_`` and are shell names."""
+    return sorted(name for name in env if re.fullmatch(r"DYLD_\w*", name, re.ASCII))
+
+
+def _open_files_ceiling() -> Optional[int]:
+    """macOS's ceiling on a process's open-file limit,
+    ``kern.maxfilesperproc``, or None when it cannot be read."""
+    try:
+        return int(subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.maxfilesperproc"],
+            capture_output=True, text=True, timeout=30, check=True).stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _mac_open_files() -> Tuple[int, str]:
+    """The open-file limit a test run asks for on macOS,
+    ``TEST_OPEN_FILES`` bounded by ``kern.maxfilesperproc``, and the words
+    that name that ceiling."""
+    ceiling = _open_files_ceiling()
+    if ceiling is None:
+        return TEST_OPEN_FILES, "kern.maxfilesperproc could not be read"
+    return min(ceiling, TEST_OPEN_FILES), f"kern.maxfilesperproc is {ceiling}"
+
+
+def wrapped_open_file_limit(soft: int, hard: int, want: int = TEST_OPEN_FILES) -> int:
     """The soft limit the per-run wrapper gives a test run, from the soft
-    and hard limits it inherits: 65536 bounded by the hard limit, never
+    and hard limits it inherits: ``want`` bounded by the hard limit, never
     below a higher soft limit (``resource.RLIM_INFINITY`` is unlimited)."""
     try:
         import resource
         unlimited = resource.RLIM_INFINITY
     except ImportError:  # read on a Windows host for a container's limits
         unlimited = -1
-    want = TEST_OPEN_FILES if hard == unlimited else min(hard, TEST_OPEN_FILES)
+    want = want if hard == unlimited else min(hard, want)
     return soft if soft == unlimited or soft >= want else want
 
 
@@ -437,24 +481,41 @@ _PY_MARKER_ANCHOR = '        open(run_tmp + ".langadapter-cosmic-ray", "x").clos
 _PY_PATH_ANCHOR = "    sys.path[0] = root\n"
 
 
+def _mac_open_files_text(text: str) -> str:
+    """``text``, the shell wrapper, as it runs on macOS: it asks for the
+    limit of ``_mac_open_files``, and a raise the system refuses stops the
+    run with ``_OPEN_FILES_REFUSED`` and a line that names the limits."""
+    want, ceiling = _mac_open_files()
+    return text.replace(f"_want={TEST_OPEN_FILES}\n", f"_want={want}\n").replace(
+        '  ulimit -S -n "$_want" 2>/dev/null || true\n',
+        '  if ! ulimit -S -n "$_want"; then\n'
+        f'    echo "{_OPEN_FILES_LINE}$_want, the hard limit is $_hard'
+        f' and {ceiling}." >&2\n'
+        f'    exit {_OPEN_FILES_REFUSED}\n'
+        '  fi\n')
+
+
 def _per_run_wrapper_text(posix: bool,
                           journal: Optional[Tuple[Path, str]] = None,
                           plugin_dir: Optional[Path] = None,
-                          target: Optional[str] = None,
+                          source_root_default: bool = False,
                           import_roots: Sequence[str] = (),
                           owner: str = "",
-                          record_dir: Optional[str] = None) -> str:
+                          record_dir: Optional[str] = None,
+                          mac: Optional[Sequence[str]] = None) -> str:
     """The per-run wrapper: on a POSIX host the shell wrapper with the
-    variable prefix, else the Python wrapper.
+    variable prefix, else the Python wrapper. ``mac``, on macOS, names the
+    dynamic linker variables the session carries (``_carried``): the shell
+    wrapper takes its open-file limit there (``_mac_open_files_text``) and
+    gives the test process each of them whose carrier is set, and not the
+    carrier.
 
     ``journal`` (the evidence directory, and the module under mutation
     relative to the source root) makes each run write its per-test journal
     (the timeout evidence) into a directory of its own there, named by its
-    process id. ``target`` (the module under mutation relative to the
-    source root) turns on the instrument's per-test restore of that module,
-    as container runs do, so a test that rebinds one of its names does not
-    change what later tests see. ``plugin_dir`` holds the journal plugin for
-    a test command without the instrument and goes on the import path.
+    process id. ``source_root_default`` makes the start directory the
+    source root unless the process names one. ``plugin_dir`` holds the
+    journal plugin, goes on the import path and does the same.
     ``import_roots``, directories of the source root, go first on the import
     path (``CosmicRayEngine._target_roots``). ``owner``, a session's token,
     goes into the owner marker beside each run's temporary directory, so that
@@ -474,10 +535,8 @@ def _per_run_wrapper_text(posix: bool,
             text = text.replace(_PY_MARKER_ANCHOR, (
                 '        with open(run_tmp + ".langadapter-cosmic-ray", "x") as marker:\n'
                 f"            marker.write({owner!r})\n"))
-        if target is not None:
-            lines += (
-                f"    os.environ[{prefix + 'MUTATION_TARGET'!r}] = {target!r}\n"
-                f"    os.environ.setdefault({source_root!r}, os.getcwd())\n")
+        if source_root_default:
+            lines += f"    os.environ.setdefault({source_root!r}, os.getcwd())\n"
         if journal is not None:
             root, module = journal
             lines += (
@@ -504,13 +563,16 @@ def _per_run_wrapper_text(posix: bool,
                 "    sys.path[1:1] = roots\n"))
         return text.replace(_PY_JOURNAL_ANCHOR, lines + _PY_JOURNAL_ANCHOR)
     text = render(_PER_RUN_WRAPPER_SH)
+    if mac is not None:
+        text = _mac_open_files_text(text)
+        lines += "".join(
+            f'if [ -n "${{{_CARRIER}{name}+set}}" ]; then export {name}="${_CARRIER}{name}"; '
+            f"unset {_CARRIER}{name}; fi\n" for name in mac)
     if owner:
         text = text.replace(_SH_MARKER_ANCHOR, (
             f'printf %s {shlex.quote(owner)} > "$_runtmp.langadapter-cosmic-ray"'))
-    if target is not None:
-        lines += (
-            f"export {prefix}MUTATION_TARGET={shlex.quote(target)} "
-            f'{source_root}="${{{source_root}:-$PWD}}"\n')
+    if source_root_default:
+        lines += f'export {source_root}="${{{source_root}:-$PWD}}"\n'
     if journal is not None:
         root, module = journal
         lines += (
@@ -537,22 +599,25 @@ def _per_run_wrapper_text(posix: bool,
 def _write_per_run_wrapper(directory: Path, executable: str,
                            journal: Optional[Tuple[Path, str]] = None,
                            plugin_dir: Optional[Path] = None,
-                           target: Optional[str] = None,
+                           source_root_default: bool = False,
                            import_roots: Sequence[str] = (),
                            owner: str = "", *,
                            flags: Sequence[str] = (),
-                           record_dir: Optional[Path] = None) -> List[str]:
+                           record_dir: Optional[Path] = None,
+                           carried: Sequence[str] = ()) -> List[str]:
     """Write this host's per-run wrapper (``_per_run_wrapper_text``) beside
     the session and return the arguments that invoke it, which come before
     the test command's own. The Python wrapper runs the test command in its
-    own process, so its interpreter takes the context's ``flags``."""
+    own process, so its interpreter takes the context's ``flags``. On macOS
+    the wrapper restores the ``carried`` variables."""
     directory.mkdir(parents=True, exist_ok=True)
     posix = os.name != "nt"
     wrapper_path = directory / ("_cr_fdlimit_run.sh" if posix
                                 else "_cr_run.py")
     wrapper_path.write_text(
-        _per_run_wrapper_text(posix, journal, plugin_dir, target, import_roots,
-                              owner, None if record_dir is None else Path(record_dir).as_posix()),
+        _per_run_wrapper_text(posix, journal, plugin_dir, source_root_default, import_roots,
+                              owner, None if record_dir is None else Path(record_dir).as_posix(),
+                              mac=carried if posix and _platform() == "darwin" else None),
         encoding="utf-8")
     if posix:
         return ["sh", wrapper_path.as_posix()]
@@ -963,6 +1028,22 @@ _OPERATOR_SET_SHORTCUTS = {
 }
 
 
+def init_command(cosmic_ray: Sequence[str], config_path: Path, session_path: Path) -> List[str]:
+    """``cosmic-ray init``, which writes ``config_path``'s catalogue into the
+    session ``session_path`` without running a test, for the command start
+    ``cosmic_ray`` (``CosmicRayEngine._cosmic_ray_command``)."""
+    return [*cosmic_ray, "init", str(config_path), str(session_path)]
+
+
+def filter_command(python: str, session_path: Path, config_path: Path) -> List[str]:
+    """``cr-filter-operators``, run by the project interpreter ``python`` in
+    isolated mode, which marks the session's mutants of the operators the
+    config excludes SKIPPED. It runs from the session's directory, so no
+    project module shadows it."""
+    return [python, "-I", "-m", "cosmic_ray.tools.filters.operators_filter",
+            str(session_path), str(config_path)]
+
+
 def _compute_excluded_operators(
     allow_list: List[str], operators: Optional[List[str]],
 ) -> List[str]:
@@ -1311,6 +1392,12 @@ class CosmicRayEngine(_cr_verify._Verification):
             self._last_origin_run_s = time.perf_counter() - started
         found = read_origin(record)
         refusal = origin_refusal(found, collected=done.returncode in (0, 1))
+        if (done.returncode == _OPEN_FILES_REFUSED and _platform() == "darwin"
+                and _OPEN_FILES_LINE in (done.stderr or "")):
+            # The wrapper stopped the run before pytest (``_mac_open_files_text``),
+            # which a container's wrapper never does.
+            refusal = ("the open-file limit could not be raised in the check run before "
+                       "the first mutant")
         if refusal is None and done.returncode != 0:
             refusal = (f"the unmutated suite did not pass in the check run before the "
                        f"first mutant (pytest exit status {done.returncode}), so every "
@@ -1444,8 +1531,9 @@ class CosmicRayEngine(_cr_verify._Verification):
             try:
                 import resource
                 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                want = _mac_open_files()[0] if _platform() == "darwin" else TEST_OPEN_FILES
                 files = (f", open-file limit: workers {soft}, tests "
-                         f"{wrapped_open_file_limit(soft, hard)} (hard {hard})")
+                         f"{wrapped_open_file_limit(soft, hard, want)} (hard {hard})")
             except (ImportError, OSError, ValueError):
                 files = ""
             _log(f"[CosmicRayEngine] session SQLite at {session_path.parent} "
@@ -1475,8 +1563,7 @@ class CosmicRayEngine(_cr_verify._Verification):
         # verdict pairs with the mutant's last run. The baseline is the
         # module as Cosmic Ray reads it
         # (the text its diffs apply to), best effort. ``_timeout_journal``
-        # turns the journal off. A suite whose setup files carry no
-        # instrument journals through the adapter's plugin (``_journal_plugin``).
+        # turns the journal off. A run journals through the adapter's plugin.
         baseline_module: Optional[str] = None
         if self.config.get("_timeout_journal", True):
             try:
@@ -1509,7 +1596,7 @@ class CosmicRayEngine(_cr_verify._Verification):
             command_dir = test_dir.as_posix()
         evidence_dir = session_path.parent / "evidence"
         plugin_dir: Optional[Path] = None
-        if baseline_module is not None and self.config.get("_journal_plugin"):
+        if baseline_module is not None:
             plugin_dir = session_path.parent / "journal_plugin"
             plugin_dir.mkdir(parents=True, exist_ok=True)
             (plugin_dir / f"{JOURNAL_PLUGIN}.py").write_text(
@@ -1525,9 +1612,9 @@ class CosmicRayEngine(_cr_verify._Verification):
             session_path.parent, executable,
             journal=(None if baseline_module is None
                      else (evidence_dir, module_path)),
-            plugin_dir=plugin_dir, target=module_path,
+            plugin_dir=plugin_dir, source_root_default=True,
             import_roots=self._target_roots(sess, module_path),
-            owner=sess._run_owner, flags=flags, record_dir=record_dir)
+            owner=sess._run_owner, flags=flags, record_dir=record_dir, carried=_carried(env))
         plugins = ["-p", RECORD_PLUGIN] + (
             ["-p", JOURNAL_PLUGIN] if plugin_dir is not None else [])
         config = self._session_config(
@@ -1667,7 +1754,7 @@ class CosmicRayEngine(_cr_verify._Verification):
             init_timeout = int(self.config["cosmic_ray_init_timeout_s"])
             try:
                 ir = _process_tree.run(
-                    [*cosmic_ray, "init", str(config_path), str(session_path)],
+                    init_command(cosmic_ray, config_path, session_path),
                     text=True, encoding="utf-8", errors="replace", timeout=init_timeout,
                     env=env, cwd=str(project_root),
                 )
@@ -2089,10 +2176,9 @@ class CosmicRayEngine(_cr_verify._Verification):
         # Its raised open-file limit keeps a heavy scientific import stack from
         # hitting EMFILE in collection, a false kill. A file keeps quotes out
         # of the test command (TOML-literal-safe). Written once the target is
-        # known (``_target_roots``). It names the target, as the host's
-        # wrapper does: the launcher names it only for its own runs, and the
-        # origin check, which runs outside it, needs the instrument's
-        # per-test restore too.
+        # known (``_target_roots``). It sets the source root, as the host's
+        # wrapper does: the launcher sets it only for its own runs, and the
+        # origin check runs outside it.
         fdlimit_path = cr_dir / "_cr_fdlimit_run.sh"
         serial_auxiliary = self.serial_auxiliary
         fail_on_unresolved = self.fail_on_unresolved
@@ -2124,7 +2210,7 @@ class CosmicRayEngine(_cr_verify._Verification):
         (record_dir / f"{RECORD_PLUGIN}.py").write_text(
             run_record_text(), encoding="utf-8")
         fdlimit_path.write_text(_per_run_wrapper_text(
-            True, target=module_path,
+            True, source_root_default=True,
             import_roots=self._target_roots(sess, module_path),
             record_dir=_cz(record_dir)),
             encoding="utf-8")
@@ -2149,12 +2235,11 @@ class CosmicRayEngine(_cr_verify._Verification):
             sess, project_root, test_dir,
             execution_suite_root=test_dir_for_command,
         )
-        # A request may turn the journal off. A suite whose setup files carry
-        # no instrument journals through the adapter's plugin, which the
-        # launcher puts on every run's import path.
+        # A request may turn the journal off. A run journals through the
+        # adapter's plugin, which the launcher puts on every run's import path.
         container_journal = bool(self.config.get("_timeout_journal", True))
         plugin_dir = None
-        if container_journal and self.config.get("_journal_plugin"):
+        if container_journal:
             plugin_dir = cr_dir / "journal_plugin"
             plugin_dir.mkdir(parents=True, exist_ok=True)
             (plugin_dir / f"{JOURNAL_PLUGIN}.py").write_text(
@@ -2492,9 +2577,14 @@ class CosmicRayEngine(_cr_verify._Verification):
         root first. In a container the root is the whole import path (the
         container executor forwards ``PYTHONPATH``, whose host value names
         host directories). The variables every test run has
-        (``_run_definition.RUN_VARIABLES``) are set, as in the normal run."""
+        (``_run_definition.RUN_VARIABLES``) are set, as in the normal run.
+        On macOS outside a container each dynamic linker variable
+        (``_carried``) is also set under its carrier name (``_CARRIER``),
+        which the per-run wrapper's shell keeps."""
         adapter = self._project_adapter()
         out = dict(run_launch_environment(adapter.context.environment))
+        if self._exec_mode() != "container" and _platform() == "darwin":
+            out.update({_CARRIER + name: out[name] for name in _carried(out)})
         self._prepend_pythonpath(out, str(project_root))
         adapter._prepend_import_root(out, project_root)
         # UTF-8 in the per-mutant runs: under Windows' cp1252 default the
@@ -3108,8 +3198,7 @@ class CosmicRayEngine(_cr_verify._Verification):
         the requested operator set."""
         try:
             done = _process_tree.run(
-                [python, "-I", "-m", "cosmic_ray.tools.filters.operators_filter",
-                 str(session_path), str(config_path)],
+                filter_command(python, session_path, config_path),
                 text=True, encoding="utf-8", errors="replace",
                 timeout=int(self.config["cosmic_ray_init_timeout_s"]),
                 cwd=str(session_path.parent),
@@ -3558,7 +3647,7 @@ class MutationSession(CommonMutationSession):
         self._prepared = target, files, settings, operators
 
     def _configure(self, settings: Dict[str, EffectiveSetting], *,
-                   journal_plugin: bool, progress: Any) -> None:
+                   progress: Any) -> None:
         """Set the shared engine for a measurement with ``settings``."""
         engine = self._engine
         engine.config["_omit_fail_fast"] = (
@@ -3567,7 +3656,6 @@ class MutationSession(CommonMutationSession):
         engine.serial_auxiliary = settings["workers"].value == 1
         journal = settings["timeout_journal"].value
         engine.config["_timeout_journal"] = journal
-        engine.config["_journal_plugin"] = journal and journal_plugin
         engine.config["_progress"] = progress
 
     def measure(self, request: MutationRequest) -> MutationRun:
@@ -3575,8 +3663,7 @@ class MutationSession(CommonMutationSession):
         target, files, settings, operators = self._prepared
         workers = settings["workers"].value
         engine = self._engine
-        self._configure(settings, journal_plugin=not self._carries_instrument(request),
-                        progress=request.progress)
+        self._configure(settings, progress=request.progress)
         session, nested = self._session, None
         pmt = settings["per_mutant_timeout"].value
         wall = settings["wall_clock_limit"].value
@@ -3711,17 +3798,12 @@ class MutationSession(CommonMutationSession):
             reason = (f"{len(unmeasured)} of {len(run.mutants)} mutants have a "
                       f"result without a test outcome ({native}) "
                       f"and count as untested")
-        # The instrument a listed setup file carries ran in every mutant's
-        # run, as in the suite's normal run, which records it alike.
-        from langadapter.python._runs import carried_instrument
-
         identity = MutationIdentity(
             observation=ObservationIdentity(
                 target=file_identity(self._engine.adapter, target),
                 suite=request.suite.identity(),
                 toolchain=self.adapter.toolchain_identity(),
-                instrument=carried_instrument(
-                    [request.suite._resolve(p).resolve() for p in request.suite.setup_files]),
+                instrument=None,
                 execution=execution_identity(self.adapter.context)),
             catalogue=(request.catalogue.name
                        or request.catalogue.kind),
@@ -3766,18 +3848,6 @@ class MutationSession(CommonMutationSession):
             elif test.qualname != FILE_ATTRIBUTION:
                 tests.append(test)
         return tuple(tests), tuple(unmatched)
-
-    @staticmethod
-    def _carries_instrument(request: MutationRequest) -> bool:
-        """Whether a setup file of the suite, listed or loaded by pytest for
-        its test files, carries the instrument, whose hooks then write the
-        journal: the journal plugin would write every line twice."""
-        suite = request.suite
-        root = Path(suite.root).resolve()
-        tests = [suite._resolve(p).resolve() for p in suite.test_files]
-        files = set(loaded_setup_files(root, tests))
-        files.update(suite._resolve(p).resolve() for p in suite.setup_files)
-        return carried_instrument(sorted(files)) is not None
 
     def _target(self, target: str) -> ProjectPath:
         return project_file(self._engine.adapter, "target", target)

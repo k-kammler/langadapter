@@ -124,7 +124,7 @@ def benchmark(adapter: Any, request: BenchmarkRequest) -> Benchmark:
                 try:
                     arguments = _junit.arguments(
                         [compiled.classes, *tools.jars, *project.run_classpath()], list(classes),
-                        reports, jvm_args=[*project.test_jvm_args,
+                        reports, platform=tools.platform, jvm_args=[*project.test_jvm_args,
                                            *adapter.context.interpreter_flags],
                         system_properties=project.test_system_properties,
                         executor=adapter._executor)

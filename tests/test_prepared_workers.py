@@ -97,7 +97,7 @@ def test_public_worker_reuses_context_session_and_lease(prepared, tmp_path, monk
                     with prepared.worker(context) as selected:
                         assert selected is context and life._CURRENT.get() is session._langadapter_execution_scope
                         assert lb.create(language, selected).context is selected
-                        assert session.run(asked).resolution.method == "measured"
+                        session.run(asked)
                         assert (Path(selected.root) / "target.py").read_text() == "during use"
                         assert prepared._prepared_copy.lease.read_bytes() == lease
                     assert life._CURRENT.get() is None
@@ -302,7 +302,7 @@ def test_python_group_retains_actual_native_worker_handles_between_borrows(prepa
         request = _request(context.root, tmp_path)
         def observed():
             with prepared.worker(context):
-                assert session.run(request).resolution.method == "measured"
+                session.run(request)
         for _ in range(2):
             assert _thread(observed) == []
             assert session._session is starts[0] and not closes
