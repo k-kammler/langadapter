@@ -1,0 +1,5 @@
+def excluded_items(self, request):
+    """The excluded lines, branches and mutants of the request's target
+    (langadapter.ExcludedItems), each with its rule and certainty, listed
+    without running a test."""
+    ...
